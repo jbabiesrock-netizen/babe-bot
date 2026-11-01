@@ -13,6 +13,8 @@ import asyncio
 import websockets
 from dataclasses import dataclass
 from enum import Enum
+from risk_management import RiskManager
+from candlestick_patterns import detect_dragonfly_doji, get_completed_candles
 
 # Configure logging
 logging.basicConfig(
@@ -60,60 +62,109 @@ class MarketData:
     volume: float
 
 class TechnicalIndicators:
-    """Calculate various technical indicators for trading signals"""
-    
+    """Calculate technical indicators while preserving the input index."""
+
+    @staticmethod
+    def _series(values, index: pd.Index) -> pd.Series:
+        return pd.Series(values, index=index)
+
     @staticmethod
     def ema(data: pd.Series, period: int) -> pd.Series:
-        return talib.EMA(data.values, timeperiod=period)
-    
+        return TechnicalIndicators._series(
+            talib.EMA(data.to_numpy(dtype=float), timeperiod=period), data.index
+        )
+
     @staticmethod
     def rsi(data: pd.Series, period: int = 14) -> pd.Series:
-        return talib.RSI(data.values, timeperiod=period)
-    
+        return TechnicalIndicators._series(
+            talib.RSI(data.to_numpy(dtype=float), timeperiod=period), data.index
+        )
+
     @staticmethod
-    def bollinger_bands(data: pd.Series, period: int = 20, std_dev: float = 2) -> Tuple[pd.Series, pd.Series, pd.Series]:
-        upper, middle, lower = talib.BBANDS(data.values, timeperiod=period, nbdevup=std_dev, nbdevdn=std_dev)
-        return upper, middle, lower
-    
+    def bollinger_bands(
+        data: pd.Series, period: int = 20, std_dev: float = 2
+    ) -> Tuple[pd.Series, pd.Series, pd.Series]:
+        upper, middle, lower = talib.BBANDS(
+            data.to_numpy(dtype=float),
+            timeperiod=period,
+            nbdevup=std_dev,
+            nbdevdn=std_dev,
+        )
+        return (
+            TechnicalIndicators._series(upper, data.index),
+            TechnicalIndicators._series(middle, data.index),
+            TechnicalIndicators._series(lower, data.index),
+        )
+
     @staticmethod
     def sma(data: pd.Series, period: int) -> pd.Series:
-        return talib.SMA(data.values, timeperiod=period)
-    
+        return TechnicalIndicators._series(
+            talib.SMA(data.to_numpy(dtype=float), timeperiod=period), data.index
+        )
+
     @staticmethod
     def volume_sma(data: pd.Series, period: int = 20) -> pd.Series:
-        return talib.SMA(data.values, timeperiod=period)
-    
+        return TechnicalIndicators._series(
+            talib.SMA(data.to_numpy(dtype=float), timeperiod=period), data.index
+        )
+
     @staticmethod
-    def atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
-        return talib.ATR(high.values, low.values, close.values, timeperiod=period)
+    def atr(
+        high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14
+    ) -> pd.Series:
+        values = talib.ATR(
+            high.to_numpy(dtype=float),
+            low.to_numpy(dtype=float),
+            close.to_numpy(dtype=float),
+            timeperiod=period,
+        )
+        return TechnicalIndicators._series(values, close.index)
+
 
 class QuotexTradingBot:
     """Main trading bot class for Quotex stablecoin pairs"""
-    
+
     def __init__(self, config_path: str = "config.json"):
         self.config = self.load_config(config_path)
         self.symbols = self.config["symbols"]
         self.timeframe = self.config["timeframe"]
         self.risk_per_trade = self.config["risk_per_trade"]
         self.running = False
-        
+
         # Initialize exchange (Note: You'll need to implement Quotex API)
         self.exchange = self.initialize_exchange()
-        
+
         # Data storage
         self.price_data = {symbol: [] for symbol in self.symbols}
         self.signals = []
-        
+        # Candlestick observations are informational, not trade signals.
+        self.pattern_observations = []
+        self.last_observed_candles = {}
+
         # Risk management
         self.max_position_size = self.config.get("max_position_size", 0.1)  # 10% max per trade
         self.daily_loss_limit = self.config.get("daily_loss_limit", 0.05)  # 5% daily loss limit
-        
+
+        self.risk_manager = RiskManager(
+            initial_balance=self.config.get("initial_balance", 10000),
+            max_risk_per_trade=self.risk_per_trade,
+            max_daily_loss=self.daily_loss_limit,
+            max_open_positions=self.config.get("risk_management",
+{}).get("max_open_positions", 3),
+            max_trades_per_hour=self.config.get("risk_management",
+{}).get("max_trades_per_hour", 10),
+            trade_history_file=os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "trade_history.csv"
+            )
+        )
+
         logger.info("Trading bot initialized successfully")
-    
+
     def load_config(self, config_path: str) -> Dict:
         """Load configuration from file"""
         default_config = {
-            "symbols": ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT"],
+            "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"],
             "timeframe": "1m",
             "risk_per_trade": 0.02,  # 2% risk per trade
             "api_key": "your_api_key_here",
@@ -128,7 +179,7 @@ class QuotexTradingBot:
                 "scalping": {"enabled": True, "min_profit": 0.5}
             }
         }
-        
+
         if os.path.exists(config_path):
             with open(config_path, 'r') as f:
                 config = json.load(f)
@@ -141,24 +192,25 @@ class QuotexTradingBot:
             with open(config_path, 'w') as f:
                 json.dump(default_config, f, indent=4)
             return default_config
-    
+
     def initialize_exchange(self):
-        """Initialize exchange connection"""
-        # Note: Quotex may not have a public API like Binance
-        # You may need to use web scraping or a different approach
+        """Initialize public market-data access for paper trading by default."""
         try:
-            # For now, using Binance as example - replace with Quotex implementation
-            exchange = ccxt.binance({
-                'apiKey': self.config.get("api_key", ""),
-                'secret': self.config.get("api_secret", ""),
-                'sandbox': self.config.get("paper_trading", True),
-                'enableRateLimit': True,
-            })
-            return exchange
+            if self.config.get("paper_trading", True):
+                # Public market data only: do not load API credentials.
+                return ccxt.coinbase({
+                    "enableRateLimit": True,
+                })
+
+            # Live mode is intentionally blocked until a separate,
+            # explicitly reviewed live-trading adapter is implemented.
+            raise RuntimeError(
+                "Live trading is not implemented. Keep paper_trading enabled."
+            )
         except Exception as e:
             logger.error(f"Failed to initialize exchange: {e}")
             return None
-    
+
     async def fetch_market_data(self, symbol: str, limit: int = 100) -> Optional[pd.DataFrame]:
         """Fetch recent market data for a symbol"""
         try:
@@ -171,176 +223,190 @@ class QuotexTradingBot:
         except Exception as e:
             logger.error(f"Error fetching data for {symbol}: {e}")
         return None
-    
+
     def calculate_ma_crossover_signal(self, df: pd.DataFrame, symbol: str) -> Optional[TradingSignal]:
         """Calculate EMA crossover signals"""
-        if len(df) < 200:
-            return None
-        
         strategies = self.config["strategies"]
-        
+
+        # Require enough candles for the enabled EMA strategies.
+        required_periods = []
+        for strategy_name in ("ma_crossover", "ma_crossover_long"):
+            strategy_config = strategies[strategy_name]
+            if strategy_config["enabled"]:
+                required_periods.append(
+                    max(
+                        strategy_config["ema_short"],
+                        strategy_config["ema_long"],
+                    )
+                )
+
+        if not required_periods or len(df) < max(required_periods):
+            return None
+
+        strategies = self.config["strategies"]
+
         # 9/21 EMA Crossover
         if strategies["ma_crossover"]["enabled"]:
             ema_9 = TechnicalIndicators.ema(df['close'], strategies["ma_crossover"]["ema_short"])
             ema_21 = TechnicalIndicators.ema(df['close'], strategies["ma_crossover"]["ema_long"])
-            
+
             current_ema_9 = ema_9.iloc[-1]
             current_ema_21 = ema_21.iloc[-1]
             prev_ema_9 = ema_9.iloc[-2]
             prev_ema_21 = ema_21.iloc[-2]
-            
+
             # Golden Cross (Buy signal)
             if prev_ema_9 <= prev_ema_21 and current_ema_9 > current_ema_21:
                 return self.create_signal(
                     symbol, SignalType.BUY, TradingStrategy.MA_CROSSOVER,
                     df['close'].iloc[-1], "Golden Cross: EMA 9 crossed above EMA 21"
                 )
-            
+
             # Death Cross (Sell signal)
             elif prev_ema_9 >= prev_ema_21 and current_ema_9 < current_ema_21:
                 return self.create_signal(
                     symbol, SignalType.SELL, TradingStrategy.MA_CROSSOVER,
                     df['close'].iloc[-1], "Death Cross: EMA 9 crossed below EMA 21"
                 )
-        
+
         # 50/200 EMA Crossover (Long-term trend)
         if strategies["ma_crossover_long"]["enabled"]:
             ema_50 = TechnicalIndicators.ema(df['close'], strategies["ma_crossover_long"]["ema_short"])
             ema_200 = TechnicalIndicators.ema(df['close'], strategies["ma_crossover_long"]["ema_long"])
-            
+
             current_ema_50 = ema_50.iloc[-1]
             current_ema_200 = ema_200.iloc[-1]
             prev_ema_50 = ema_50.iloc[-2]
             prev_ema_200 = ema_200.iloc[-2]
-            
+
             # Long-term bullish
             if prev_ema_50 <= prev_ema_200 and current_ema_50 > current_ema_200:
                 return self.create_signal(
                     symbol, SignalType.BUY, TradingStrategy.MA_CROSSOVER,
                     df['close'].iloc[-1], "Bullish Trend: EMA 50 crossed above EMA 200", confidence=0.8
                 )
-        
+
         return None
-    
+
     def calculate_rsi_signal(self, df: pd.DataFrame, symbol: str) -> Optional[TradingSignal]:
         """Calculate RSI-based signals"""
         if len(df) < 20:
             return None
-        
+
         rsi_config = self.config["strategies"]["rsi"]
         if not rsi_config["enabled"]:
             return None
-        
+
         rsi = TechnicalIndicators.rsi(df['close'])
         current_rsi = rsi.iloc[-1]
-        
+
         # Volume confirmation
         current_volume = df['volume'].iloc[-1]
         avg_volume = TechnicalIndicators.volume_sma(df['volume']).iloc[-1]
         volume_confirmation = current_volume > avg_volume * 1.2
-        
+
         # Oversold (Buy signal)
         if current_rsi < rsi_config["oversold"] and volume_confirmation:
             return self.create_signal(
                 symbol, SignalType.BUY, TradingStrategy.RSI_OVERSOLD,
                 df['close'].iloc[-1], f"RSI Oversold: {current_rsi:.2f} with volume confirmation"
             )
-        
+
         # Overbought (Sell signal)
         elif current_rsi > rsi_config["overbought"] and volume_confirmation:
             return self.create_signal(
                 symbol, SignalType.SELL, TradingStrategy.RSI_OVERSOLD,
                 df['close'].iloc[-1], f"RSI Overbought: {current_rsi:.2f} with volume confirmation"
             )
-        
+
         return None
-    
+
     def calculate_bollinger_breakout_signal(self, df: pd.DataFrame, symbol: str) -> Optional[TradingSignal]:
         """Calculate Bollinger Band breakout signals"""
         if len(df) < 25:
             return None
-        
+
         bollinger_config = self.config["strategies"]["bollinger"]
         if not bollinger_config["enabled"]:
             return None
-        
+
         upper, middle, lower = TechnicalIndicators.bollinger_bands(
             df['close'], bollinger_config["period"], bollinger_config["std_dev"]
         )
-        
+
         current_price = df['close'].iloc[-1]
         current_upper = upper.iloc[-1]
         current_lower = lower.iloc[-1]
         prev_upper = upper.iloc[-2]
         prev_lower = lower.iloc[-2]
-        
+
         # Volume confirmation
         current_volume = df['volume'].iloc[-1]
         avg_volume = TechnicalIndicators.volume_sma(df['volume']).iloc[-1]
         volume_confirmation = current_volume > avg_volume * 1.5
-        
+
         # Upper band breakout (Buy signal)
         if df['close'].iloc[-2] <= prev_upper and current_price > current_upper and volume_confirmation:
             return self.create_signal(
                 symbol, SignalType.BUY, TradingStrategy.BOLLINGER_BREAKOUT,
                 current_price, f"Upper Band Breakout with high volume"
             )
-        
+
         # Lower band breakdown (Sell signal)
         elif df['close'].iloc[-2] >= prev_lower and current_price < current_lower and volume_confirmation:
             return self.create_signal(
                 symbol, SignalType.SELL, TradingStrategy.BOLLINGER_BREAKOUT,
                 current_price, f"Lower Band Breakdown with high volume"
             )
-        
+
         return None
-    
+
     def calculate_mean_reversion_signal(self, df: pd.DataFrame, symbol: str) -> Optional[TradingSignal]:
         """Calculate mean reversion signals"""
         if len(df) < 50:
             return None
-        
+
         config = self.config["strategies"]["mean_reversion"]
         if not config["enabled"]:
             return None
-        
+
         # Calculate mean and standard deviation
         mean_price = df['close'].rolling(window=20).mean().iloc[-1]
         std_price = df['close'].rolling(window=20).std().iloc[-1]
         current_price = df['close'].iloc[-1]
-        
+
         # Z-score (how many standard deviations from mean)
         z_score = (current_price - mean_price) / std_price
-        
+
         # Buy when price is significantly below mean
         if z_score < -config["threshold"]:
             return self.create_signal(
                 symbol, SignalType.BUY, TradingStrategy.MEAN_REVERSION,
                 current_price, f"Mean Reversion: Price {z_score:.2f} std below mean"
             )
-        
+
         # Sell when price is significantly above mean
         elif z_score > config["threshold"]:
             return self.create_signal(
                 symbol, SignalType.SELL, TradingStrategy.MEAN_REVERSION,
                 current_price, f"Mean Reversion: Price {z_score:.2f} std above mean"
             )
-        
+
         return None
-    
+
     def calculate_scalping_signal(self, df: pd.DataFrame, symbol: str) -> Optional[TradingSignal]:
         """Calculate short-term scalping signals"""
         if len(df) < 10:
             return None
-        
+
         config = self.config["strategies"]["scalping"]
         if not config["enabled"]:
             return None
-        
+
         # Quick momentum check
         price_change = (df['close'].iloc[-1] - df['close'].iloc[-3]) / df['close'].iloc[-3] * 100
         volume_spike = df['volume'].iloc[-1] > df['volume'].iloc[-5:].mean() * 2
-        
+
         if abs(price_change) > config["min_profit"] and volume_spike:
             if price_change > 0:
                 return self.create_signal(
@@ -352,34 +418,76 @@ class QuotexTradingBot:
                     symbol, SignalType.SELL, TradingStrategy.SCALPING,
                     df['close'].iloc[-1], f"Scalping: Quick downward momentum {price_change:.2f}%", confidence=0.6
                 )
-        
+
         return None
-    
-    def create_signal(self, symbol: str, signal_type: SignalType, strategy: TradingStrategy, 
-                     entry_price: float, reasoning: str, confidence: float = 0.7) -> TradingSignal:
-        """Create a trading signal with risk management"""
-        
-        # Calculate ATR for stop loss and take profit
+
+    def create_signal(
+        self,
+        symbol: str,
+        signal_type: SignalType,
+        strategy: TradingStrategy,
+        entry_price: float,
+        reasoning: str,
+        confidence: float = 0.7
+    ) -> Optional[TradingSignal]:
+        """Create a trading signal with validated risk levels."""
+
+        # Only BUY and SELL signals are supported.
+        if signal_type not in (SignalType.BUY, SignalType.SELL):
+            return None
+
+        try:
+            entry_price = float(entry_price)
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            return None
+
+        if not np.isfinite(entry_price) or entry_price <= 0:
+            return None
+
+        if not np.isfinite(confidence) or not 0 <= confidence <= 1:
+            return None
+
+        # Try ATR-based stop loss and take profit.
+        atr = float("nan")
         df = self.price_data.get(symbol)
-        if df and len(df) > 14:
-            atr = TechnicalIndicators.atr(df['high'], df['low'], df['close']).iloc[-1]
-            
-            if signal_type == SignalType.BUY:
-                stop_loss = entry_price - (atr * 2)  # 2x ATR stop loss
-                take_profit = entry_price + (atr * 3)  # 3x ATR take profit
-            else:
-                stop_loss = entry_price + (atr * 2)
-                take_profit = entry_price - (atr * 3)
+
+        if isinstance(df, pd.DataFrame) and len(df) > 14:
+            atr_value = TechnicalIndicators.atr(
+                df["high"], df["low"], df["close"]
+            ).iloc[-1]
+
+            if pd.notna(atr_value):
+                atr = float(atr_value)
+
+        if np.isfinite(atr) and atr > 0:
+            risk_amount = atr * 2
+            reward_amount = atr * 3
         else:
-            # Default risk/reward if no ATR available
+            # Fall back to the configured percentage risk.
             risk_amount = entry_price * self.risk_per_trade
-            if signal_type == SignalType.BUY:
-                stop_loss = entry_price - risk_amount
-                take_profit = entry_price + (risk_amount * 1.5)
-            else:
-                stop_loss = entry_price + risk_amount
-                take_profit = entry_price - (risk_amount * 1.5)
-        
+            reward_amount = risk_amount * 1.5
+
+        if signal_type == SignalType.BUY:
+            stop_loss = entry_price - risk_amount
+            take_profit = entry_price + reward_amount
+        else:
+            stop_loss = entry_price + risk_amount
+            take_profit = entry_price - reward_amount
+
+        # Reject invalid or incorrectly positioned risk levels.
+        if not all(np.isfinite(value) and value > 0 for value in (
+            stop_loss, take_profit
+        )):
+            return None
+
+        if signal_type == SignalType.BUY:
+            if not stop_loss < entry_price < take_profit:
+                return None
+        else:
+            if not take_profit < entry_price < stop_loss:
+                return None
+
         return TradingSignal(
             symbol=symbol,
             signal_type=signal_type,
@@ -391,94 +499,178 @@ class QuotexTradingBot:
             timestamp=datetime.now(),
             reasoning=reasoning
         )
-    
+
+
     def filter_signals(self, signals: List[TradingSignal]) -> List[TradingSignal]:
-        """Filter signals based on market conditions and risk management"""
+        """Filter signals using confidence and risk checks before resolving conflicts."""
         filtered_signals = []
-        
+
         for signal in signals:
-            # Check confidence threshold
+            if signal.signal_type == SignalType.HOLD:
+                continue
+
             if signal.confidence < 0.6:
                 continue
-            
-            # Check for conflicting signals (same symbol with opposite direction)
-            conflicting = [s for s in filtered_signals if s.symbol == signal.symbol and s.signal_type != signal.signal_type]
-            if conflicting:
-                # Keep the higher confidence signal
-                if signal.confidence > conflicting[0].confidence:
-                    filtered_signals.remove(conflicting[0])
-                    filtered_signals.append(signal)
+
+            # Check risk eligibility before changing existing filtered signals.
+            side = (
+                "buy"
+                if signal.signal_type == SignalType.BUY
+                else "sell"
+            )
+
+            allowed, reason = self.risk_manager.can_open_position(
+                signal.symbol,
+                side,
+            )
+
+            if not allowed:
+                logger.info(
+                    "Risk manager rejected %s signal for %s: %s",
+                    signal.signal_type.value,
+                    signal.symbol,
+                    reason,
+                )
                 continue
-            
-            # Check daily loss limit
-            # This would need actual P&L tracking implementation
+
+            # Resolve opposing signals only after the new signal is approved.
+            conflicting = [
+                existing for existing in filtered_signals
+                if existing.symbol == signal.symbol
+                and existing.signal_type != signal.signal_type
+            ]
+
+            if conflicting:
+                strongest_conflict = max(
+                    conflicting,
+                    key=lambda existing: existing.confidence,
+                )
+
+                if signal.confidence <= strongest_conflict.confidence:
+                    continue
+
+                filtered_signals = [
+                    existing for existing in filtered_signals
+                    if existing not in conflicting
+                ]
+
             filtered_signals.append(signal)
-        
+
         return filtered_signals
-    
+
+    def observe_candlestick_patterns(self, symbol: str, df: pd.DataFrame) -> List[dict]:
+        """Record patterns from completed candles without creating trade signals."""
+        observations = []
+
+        try:
+            completed = get_completed_candles(df, self.timeframe).sort_index()
+
+            for candle_timestamp, candle in completed.iterrows():
+                previous_timestamp = self.last_observed_candles.get(symbol)
+
+                if previous_timestamp is not None and candle_timestamp <= previous_timestamp:
+                    continue
+
+                # Mark this candle as examined, even if no pattern is detected.
+                self.last_observed_candles[symbol] = candle_timestamp
+
+                pattern = detect_dragonfly_doji(candle)
+
+                if pattern is None:
+                    continue
+
+                record = {
+                    "symbol": symbol,
+                    "pattern": pattern.pattern,
+                    "direction": pattern.direction,
+                    "timestamp": pattern.timestamp or str(candle_timestamp),
+                    "explanation": pattern.explanation,
+                }
+
+                observations.append(record)
+                self.pattern_observations.append(record)
+
+                logger.info(
+                    "Observed %s on %s at %s",
+                    pattern.pattern,
+                    symbol,
+                    candle_timestamp,
+                )
+
+            # Keep recent observations bounded in memory.
+            self.pattern_observations = self.pattern_observations[-500:]
+
+        except Exception as e:
+            logger.error("Error observing candlestick patterns for %s: %s", symbol, e)
+
+        return observations
+
     async def analyze_symbol(self, symbol: str) -> List[TradingSignal]:
         """Analyze a single symbol for trading signals"""
         signals = []
-        
+
         try:
             df = await self.fetch_market_data(symbol, limit=200)
             if df is None or len(df) < 50:
                 return signals
-            
+
             # Store for ATR calculations
             self.price_data[symbol] = df
-            
+
+            # Observe completed candles; observations do not create trade signals.
+            self.observe_candlestick_patterns(symbol, df)
+
             # Generate signals from different strategies
             ma_signal = self.calculate_ma_crossover_signal(df, symbol)
             if ma_signal:
                 signals.append(ma_signal)
-            
+
             rsi_signal = self.calculate_rsi_signal(df, symbol)
             if rsi_signal:
                 signals.append(rsi_signal)
-            
+
             bollinger_signal = self.calculate_bollinger_breakout_signal(df, symbol)
             if bollinger_signal:
                 signals.append(bollinger_signal)
-            
+
             mean_reversion_signal = self.calculate_mean_reversion_signal(df, symbol)
             if mean_reversion_signal:
                 signals.append(mean_reversion_signal)
-            
+
             scalping_signal = self.calculate_scalping_signal(df, symbol)
             if scalping_signal:
                 signals.append(scalping_signal)
-            
+
         except Exception as e:
             logger.error(f"Error analyzing {symbol}: {e}")
-        
+
         return signals
-    
+
     async def run_analysis(self):
         """Run analysis on all symbols"""
         all_signals = []
-        
+
         for symbol in self.symbols:
             signals = await self.analyze_symbol(symbol)
             all_signals.extend(signals)
-            
+
             # Small delay to avoid rate limiting
             await asyncio.sleep(0.1)
-        
+
         # Filter and rank signals
         filtered_signals = self.filter_signals(all_signals)
-        
+
         # Sort by confidence
         filtered_signals.sort(key=lambda x: x.confidence, reverse=True)
-        
+
         return filtered_signals
-    
+
     def log_signals(self, signals: List[TradingSignal]):
         """Log trading signals"""
         if not signals:
             logger.info("No trading signals generated")
             return
-        
+
         logger.info(f"Generated {len(signals)} trading signals:")
         for signal in signals:
             logger.info(f"  {signal.symbol} {signal.signal_type.value} | "
@@ -488,33 +680,92 @@ class QuotexTradingBot:
                        f"SL: {signal.stop_loss:.6f} | "
                        f"TP: {signal.take_profit:.6f} | "
                        f"Reason: {signal.reasoning}")
-    
+    def execute_paper_signals(self, signals: List[TradingSignal]):
+        """Execute approved signals in the local paper-trading simulator."""
+
+        # Never execute through this method unless paper mode is enabled.
+        if not self.config.get("paper_trading", True):
+            logger.error("Paper execution blocked: paper_trading is disabled.")
+            return
+
+        # Get the latest available market prices.
+        current_prices = {}
+
+        for symbol, df in self.price_data.items():
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                try:
+                    price = float(df["close"].iloc[-1])
+                    if np.isfinite(price) and price > 0:
+                        current_prices[symbol] = price
+                except (KeyError, TypeError, ValueError):
+                    logger.warning("Could not read latest price for %s", symbol)
+
+        # Update existing simulated positions first.
+        self.risk_manager.update_positions(current_prices)
+
+        # Respect the risk manager's emergency and daily stop conditions.
+        should_stop, reason = self.risk_manager.should_stop_trading()
+
+        if should_stop:
+            logger.warning("Paper trading paused by risk manager: %s", reason)
+            return
+
+        # Open simulated positions for approved signals.
+        for signal in signals:
+            side = (
+                "buy"
+                if signal.signal_type == SignalType.BUY
+                else "sell"
+            )
+
+            position = self.risk_manager.open_position(
+                symbol=signal.symbol,
+                side=side,
+                entry_price=signal.entry_price,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit
+            )
+
+            if position is not None:
+                logger.info(
+                    "PAPER POSITION OPENED: %s %s at %.6f | "
+                    "Size: %.8f | SL: %.6f | TP: %.6f",
+                    side.upper(),
+                    signal.symbol,
+                    position.entry_price,
+                    position.size,
+                    position.stop_loss,
+                    position.take_profit
+                )
+
     async def start_trading(self):
         """Main trading loop"""
         logger.info("Starting trading bot...")
         self.running = True
-        
+
         while self.running:
             try:
                 # Run analysis
                 signals = await self.run_analysis()
-                
+                self.signals.extend(signals)
+                self.signals = self.signals[-100:]
+
                 # Log signals
                 self.log_signals(signals)
-                
-                # Here you would implement actual order execution
-                # For now, we'll just log the signals
-                
+
+                # Execute approved signals in paper mode only.
+                self.execute_paper_signals(signals)
+
                 # Wait for next interval (1 minute)
                 await asyncio.sleep(60)
-                
+
             except KeyboardInterrupt:
                 logger.info("Stopping trading bot...")
                 self.running = False
             except Exception as e:
                 logger.error(f"Error in trading loop: {e}")
                 await asyncio.sleep(10)
-    
+
     def stop_trading(self):
         """Stop the trading bot"""
         self.running = False
@@ -522,7 +773,7 @@ class QuotexTradingBot:
 # Main execution
 if __name__ == "__main__":
     bot = QuotexTradingBot()
-    
+
     try:
         asyncio.run(bot.start_trading())
     except KeyboardInterrupt:

@@ -22,3 +22,31 @@
 # virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
 hs_err_pid*
 replay_pid*
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Pytest
+.pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# Local logs
+*.log
+
+# Local backup files
+*.backup
+*.bak
+
+# Local trading data
+trade_history.csv
+risk_state.json

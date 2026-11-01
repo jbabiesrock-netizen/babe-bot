@@ -1,0 +1,385 @@
+
+import pytest
+
+from risk_management import RiskManager
+
+
+@pytest.fixture
+def risk_manager():
+    return RiskManager(initial_balance=10000)
+
+
+def test_valid_buy_position_opens(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert position is not None
+    assert position.symbol == "BTC/USDT"
+    assert position.status == "open"
+    assert len(risk_manager.positions) == 1
+
+
+def test_valid_sell_position_opens(risk_manager):
+    position = risk_manager.open_position(
+        "ETH/USDT", "sell", 100, 105, 90
+    )
+
+    assert position is not None
+    assert position.side == "sell"
+
+
+@pytest.mark.parametrize(
+    "symbol,side,entry,stop,target",
+    [
+        ("", "buy", 100, 95, 110),
+        ("BTC/USDT", "hold", 100, 95, 110),
+        ("BTC/USDT", "buy", 0, 95, 110),
+        ("BTC/USDT", "buy", 100, 105, 110),
+        ("BTC/USDT", "buy", 100, 95, 90),
+        ("BTC/USDT", "sell", 100, 95, 90),
+        ("BTC/USDT", "sell", 100, 105, 110),
+    ],
+)
+def test_invalid_positions_are_rejected(
+    risk_manager, symbol, side, entry, stop, target
+):
+    original_balance = risk_manager.current_balance
+
+    position = risk_manager.open_position(
+        symbol, side, entry, stop, target
+    )
+
+    assert position is None
+    assert risk_manager.current_balance == original_balance
+    assert len(risk_manager.positions) == 0
+
+
+def test_position_reserves_margin(risk_manager):
+    original_balance = risk_manager.current_balance
+
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert position is not None
+    assert risk_manager.current_balance == pytest.approx(
+        original_balance - 100
+    )
+
+
+def test_duplicate_symbol_is_rejected(risk_manager):
+    first = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    balance_after_first = risk_manager.current_balance
+
+    second = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert first is not None
+    assert second is None
+    assert risk_manager.current_balance == balance_after_first
+    assert len(risk_manager.positions) == 1
+
+
+def test_maximum_open_positions_is_enforced(risk_manager):
+    for symbol in ["BTC/USDT", "ETH/USDT", "SOL/USDT"]:
+        position = risk_manager.open_position(
+            symbol, "buy", 100, 95, 110
+        )
+        assert position is not None
+
+    balance_after_three = risk_manager.current_balance
+
+    fourth = risk_manager.open_position(
+        "XRP/USDT", "buy", 100, 95, 110
+    )
+
+    assert fourth is None
+    assert len(risk_manager.positions) == 3
+    assert risk_manager.current_balance == balance_after_three
+
+
+def test_insufficient_margin_is_rejected(risk_manager):
+    risk_manager.current_balance = 500
+
+    # Isolate the margin check from normal eligibility and sizing.
+    risk_manager.can_open_position = (
+        lambda symbol, side: (True, "Test only")
+    )
+    risk_manager.calculate_position_size = (
+        lambda entry, stop, side: 100
+    )
+
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert position is None
+    assert risk_manager.current_balance == 500
+    assert len(risk_manager.positions) == 0
+
+def test_closing_profitable_position_updates_balance(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert position is not None
+
+    risk_manager.close_position(position, 105, "Test profit")
+
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx(50)
+    assert risk_manager.current_balance == pytest.approx(10050)
+    assert len(risk_manager.positions) == 0
+    assert len(risk_manager.closed_positions) == 1
+    assert risk_manager.total_trades == 1
+    assert risk_manager.winning_trades == 1
+    assert risk_manager.total_profit == pytest.approx(50)
+
+
+def test_closing_losing_position_updates_balance(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert position is not None
+
+    risk_manager.close_position(position, 95, "Test loss")
+
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx(-50)
+    assert risk_manager.current_balance == pytest.approx(9950)
+    assert len(risk_manager.positions) == 0
+    assert len(risk_manager.closed_positions) == 1
+    assert risk_manager.total_trades == 1
+    assert risk_manager.losing_trades == 1
+    assert risk_manager.total_loss == pytest.approx(50)
+
+
+def test_already_closed_position_cannot_be_closed_twice(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert position is not None
+
+    risk_manager.close_position(position, 105, "First close")
+
+    balance_after_close = risk_manager.current_balance
+    trades_after_close = risk_manager.total_trades
+
+    risk_manager.close_position(position, 110, "Second close")
+
+    assert risk_manager.current_balance == balance_after_close
+    assert risk_manager.total_trades == trades_after_close
+    assert len(risk_manager.closed_positions) == 1
+
+def test_update_positions_calculates_unrealized_profit(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    risk_manager.update_positions({"BTC/USDT": 105})
+
+    assert position.unrealized_pnl == pytest.approx(50)
+    assert position.status == "open"
+
+
+def test_update_positions_calculates_unrealized_loss(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    risk_manager.update_positions({"BTC/USDT": 98})
+
+    assert position.unrealized_pnl == pytest.approx(-20)
+    assert position.status == "open"
+
+
+def test_buy_position_closes_at_stop_loss(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    risk_manager.update_positions({"BTC/USDT": 94})
+
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx(-60)
+    assert len(risk_manager.positions) == 0
+
+
+def test_buy_position_closes_at_take_profit(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    risk_manager.update_positions({"BTC/USDT": 111})
+
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx(110)
+    assert len(risk_manager.positions) == 0
+
+
+def test_multiple_positions_close_without_skipping(risk_manager):
+    positions = []
+
+    for symbol in ["BTC/USDT", "ETH/USDT", "SOL/USDT"]:
+        position = risk_manager.open_position(
+            symbol, "buy", 100, 95, 110
+        )
+        assert position is not None
+        positions.append(position)
+
+    risk_manager.update_positions({
+        "BTC/USDT": 94,
+        "ETH/USDT": 94,
+        "SOL/USDT": 94,
+    })
+
+    assert all(p.status == "closed" for p in positions)
+    assert len(risk_manager.positions) == 0
+    assert len(risk_manager.closed_positions) == 3
+
+def test_sell_position_closes_at_stop_loss(risk_manager):
+    position = risk_manager.open_position(
+        "ETH/USDT", "sell", 100, 105, 90
+    )
+
+    risk_manager.update_positions({"ETH/USDT": 106})
+
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx(-60)
+    assert len(risk_manager.positions) == 0
+
+
+def test_sell_position_closes_at_take_profit(risk_manager):
+    position = risk_manager.open_position(
+        "ETH/USDT", "sell", 100, 105, 90
+    )
+
+    risk_manager.update_positions({"ETH/USDT": 89})
+
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx(110)
+    assert len(risk_manager.positions) == 0
+
+def test_emergency_close_closes_all_positions(risk_manager):
+    positions = []
+
+    for symbol in ["BTC/USDT", "ETH/USDT", "SOL/USDT"]:
+        position = risk_manager.open_position(
+            symbol, "buy", 100, 95, 110
+        )
+        assert position is not None
+        positions.append(position)
+
+    risk_manager.close_all_positions({
+        "BTC/USDT": 100,
+        "ETH/USDT": 100,
+        "SOL/USDT": 100,
+    })
+
+    assert all(p.status == "closed" for p in positions)
+    assert len(risk_manager.positions) == 0
+    assert len(risk_manager.closed_positions) == 3
+
+
+def test_emergency_close_preserves_position_without_price(risk_manager):
+    btc = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+    eth = risk_manager.open_position(
+        "ETH/USDT", "buy", 100, 95, 110
+    )
+
+    risk_manager.close_all_positions({"BTC/USDT": 100})
+
+    assert btc.status == "closed"
+    assert eth.status == "open"
+    assert len(risk_manager.positions) == 1
+    assert risk_manager.positions[0] is eth
+
+
+def test_daily_loss_limit_stops_trading(risk_manager):
+    risk_manager.max_daily_loss = 0.001
+
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+    assert position is not None
+
+    risk_manager.close_position(position, 90, "Test loss")
+
+    should_stop, reason = risk_manager.should_stop_trading()
+
+    assert should_stop is True
+    assert "Daily loss limit" in reason
+
+def test_unrealized_daily_loss_limit_stops_trading(risk_manager):
+    risk_manager.max_daily_loss = 0.001
+
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+    assert position is not None
+
+    risk_manager.update_positions({"BTC/USDT": 96})
+
+    assert position.status == "open"
+    assert position.unrealized_pnl < -10
+
+    should_stop, reason = risk_manager.should_stop_trading()
+
+    assert should_stop is True
+    assert "Daily loss limit" in reason
+
+
+def test_maximum_drawdown_stops_trading(risk_manager):
+    risk_manager.max_drawdown = 0.20
+
+    should_stop, reason = risk_manager.should_stop_trading()
+
+    assert should_stop is True
+    assert "Maximum drawdown" in reason
+
+
+def test_low_balance_stops_trading(risk_manager):
+    risk_manager.current_balance = 4000
+
+    should_stop, reason = risk_manager.should_stop_trading()
+
+    assert should_stop is True
+    assert "Balance too low" in reason
+
+def test_closed_trade_is_saved_to_readable_journal(tmp_path):
+    journal_file = tmp_path / "test_trade_history.csv"
+
+    risk_manager = RiskManager(
+        initial_balance=10000,
+        trade_history_file=str(journal_file)
+    )
+
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+
+    assert position is not None
+
+    risk_manager.close_position(position, 105, "Profit target reached")
+
+    assert journal_file.exists()
+
+    with open(journal_file, newline="", encoding="utf-8") as file:
+        journal = file.read()
+
+    assert "Trading Pair" in journal
+    assert "Direction" in journal
+    assert "Profit / Loss" in journal
+    assert "Profit target reached" in journal
+    assert "BTC/USDT" in journal
+    assert "Profit" in journal
+    assert "50.0" in journal
