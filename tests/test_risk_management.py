@@ -383,3 +383,67 @@ def test_closed_trade_is_saved_to_readable_journal(tmp_path):
     assert "BTC/USDT" in journal
     assert "Profit" in journal
     assert "50.0" in journal
+
+
+def test_open_position_and_balance_restore_after_restart(tmp_path):
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+
+    manager = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+
+    position = manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+    assert position is not None
+
+    saved_balance = manager.current_balance
+
+    restarted = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+
+    assert restarted.current_balance == pytest.approx(saved_balance)
+    assert len(restarted.positions) == 1
+    assert restarted.positions[0].symbol == "BTC/USDT"
+    assert restarted.positions[0].side == "buy"
+    assert restarted.positions[0].status == "open"
+    assert restarted.positions[0].entry_time == position.entry_time
+    assert restarted.daily_trades == 1
+
+
+def test_closed_trade_and_performance_restore_after_restart(tmp_path):
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+
+    manager = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+
+    position = manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+    assert position is not None
+
+    manager.close_position(position, 105, "Test profit")
+
+    restarted = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+
+    assert restarted.current_balance == pytest.approx(10050)
+    assert len(restarted.positions) == 0
+    assert len(restarted.closed_positions) == 1
+    assert restarted.closed_positions[0].realized_pnl == pytest.approx(50)
+    assert restarted.total_trades == 1
+    assert restarted.winning_trades == 1
+    assert restarted.total_profit == pytest.approx(50)
