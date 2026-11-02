@@ -11,6 +11,8 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 import logging
+import os
+from dataclasses import dataclass, asdict
 
 logger = logging.getLogger(__name__)
 
@@ -89,54 +91,160 @@ class RiskManager:
                 f"{self.daily_starting_equity:.2f}"
             )
             self.save_risk_state()
+    # ---------- persistence helpers ----------
+
+    @staticmethod
+    def _position_to_dict(p: Position) -> dict:
+        d = asdict(p)
+        d["entry_time"] = p.entry_time.isoformat()
+        d["close_time"] = p.close_time.isoformat() if p.close_time else None
+        return d
+
+    @staticmethod
+    def _position_from_dict(d: dict) -> Position:
+        side = str(d["side"]).lower()
+        if side not in ("buy", "sell"):
+            raise ValueError(f"bad side: {side}")
+        numbers = {
+            k: float(d[k]) for k in
+            ("entry_price", "size", "stop_loss", "take_profit",
+             "unrealized_pnl", "realized_pnl")
+        }
+        if not all(np.isfinite(v) for v in numbers.values()):
+            raise ValueError("non-finite number in saved position")
+        return Position(
+            symbol=str(d["symbol"]),
+            side=side,
+            entry_time=datetime.fromisoformat(d["entry_time"]),
+            close_time=(datetime.fromisoformat(d["close_time"])
+                        if d.get("close_time") else None),
+            status=str(d["status"]),
+            **numbers,
+        )
 
     def save_risk_state(self):
-        """Persist daily risk metrics so they survive bot restarts."""
+        """Persist account and daily risk state so they survive restarts."""
         state = {
+            "version": 2,
             "date": self.last_reset.isoformat(),
             "daily_starting_equity": self.daily_starting_equity,
             "daily_trades": self.daily_trades,
             "daily_loss": self.daily_loss,
+            "account": {
+                "current_balance": self.current_balance,
+                "positions": [self._position_to_dict(p) for p in self.positions],
+                "closed_positions": [
+                    self._position_to_dict(p) for p in self.closed_positions[-500:]
+                ],
+                "trade_timestamps": [t.isoformat() for t in self.trade_timestamps],
+                "performance": {
+                    "total_trades": self.total_trades,
+                    "winning_trades": self.winning_trades,
+                    "losing_trades": self.losing_trades,
+                    "total_profit": self.total_profit,
+                    "total_loss": self.total_loss,
+                    "peak_balance": self.peak_balance,
+                    "max_drawdown": self.max_drawdown,
+                },
+            },
         }
 
+        tmp_path = f"{self.risk_state_file}.tmp"
         try:
-            with open(self.risk_state_file, "w", encoding="utf-8") as state_file:
-                json.dump(state, state_file, indent=4)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.risk_state_file)  # atomic swap
         except OSError as e:
             logger.error(f"Could not save risk state: {e}")
 
-    def load_risk_state(self):
-        """Restore daily risk metrics from the persisted state file."""
+    def _restore_account_state(self, state: dict) -> bool:
+        """Restore balance, positions and performance. All-or-nothing."""
+        account = state.get("account")
+        if account is None:
+            return False  # old-format file, nothing to restore
         try:
-            with open(self.risk_state_file, "r", encoding="utf-8") as state_file:
-                state = json.load(state_file)
+            balance = float(account["current_balance"])
+            if not np.isfinite(balance) or balance < 0:
+                raise ValueError("invalid saved balance")
 
+            positions = [self._position_from_dict(p) for p in account["positions"]]
+            closed = [self._position_from_dict(p)
+                      for p in account.get("closed_positions", [])]
+            timestamps = [datetime.fromisoformat(t)
+                          for t in account.get("trade_timestamps", [])]
+
+            perf = account["performance"]
+            total_trades = int(perf["total_trades"])
+            winning = int(perf["winning_trades"])
+            losing = int(perf["losing_trades"])
+            total_profit = float(perf["total_profit"])
+            total_loss = float(perf["total_loss"])
+            peak = float(perf["peak_balance"])
+            drawdown = float(perf["max_drawdown"])
+            if not all(np.isfinite(v) for v in
+                       (total_profit, total_loss, peak, drawdown)):
+                raise ValueError("non-finite performance value")
+        except (KeyError, TypeError, ValueError) as e:
+            logger.warning(f"Could not restore account state: {e}")
+            return False
+
+        self.current_balance = balance
+        self.positions = positions
+        self.closed_positions = closed
+        self.trade_timestamps = timestamps
+        self.total_trades = total_trades
+        self.winning_trades = winning
+        self.losing_trades = losing
+        self.total_profit = total_profit
+        self.total_loss = total_loss
+        self.peak_balance = peak
+        self.max_drawdown = drawdown
+        logger.info("Account state restored successfully.")
+        return True
+
+    def load_risk_state(self):
+        """Restore account state (always) and daily metrics (same day only)."""
+        try:
+            with open(self.risk_state_file, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except FileNotFoundError:
+            logger.info("No saved risk state found. Starting fresh.")
+            return
+        except (OSError, ValueError) as e:  # JSONDecodeError is a ValueError
+            logger.warning(f"Could not read risk state: {e}")
+            return
+
+        account_restored = self._restore_account_state(state)
+
+        try:
             saved_date = datetime.fromisoformat(state["date"]).date()
             starting_equity = float(state["daily_starting_equity"])
             daily_trades = int(state["daily_trades"])
             daily_loss = float(state["daily_loss"])
+        except (KeyError, TypeError, ValueError) as e:
+            logger.warning(f"Could not restore daily risk state: {e}")
+            return
 
-            if (
-                saved_date != datetime.now().date()
-                or not np.isfinite(starting_equity)
-                or starting_equity <= 0
-                or daily_trades < 0
-                or not np.isfinite(daily_loss)
-            ):
-                logger.warning("Saved risk state is invalid or from another day.")
-                return
+        if (
+            saved_date != datetime.now().date()
+            or not np.isfinite(starting_equity)
+            or starting_equity <= 0
+            or daily_trades < 0
+            or not np.isfinite(daily_loss)
+        ):
+            logger.warning("Saved daily state is invalid or from another day.")
+            if account_restored:
+                # New day: today's baseline is the restored equity
+                self.daily_starting_equity = self.get_risk_metrics().total_balance
+            return
 
-            self.last_reset = saved_date
-            self.daily_starting_equity = starting_equity
-            self.daily_trades = daily_trades
-            self.daily_loss = daily_loss
-
-            logger.info("Daily risk state restored successfully.")
-
-        except FileNotFoundError:
-            logger.info("No saved risk state found. Starting with fresh daily metrics.")
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as e:
-            logger.warning(f"Could not restore risk state: {e}")
+        self.last_reset = saved_date
+        self.daily_starting_equity = starting_equity
+        self.daily_trades = daily_trades
+        self.daily_loss = daily_loss
+        logger.info("Daily risk state restored successfully.")
 
     def calculate_position_size(self, entry_price: float, stop_loss: float,
                                 side: str) -> float:
@@ -475,6 +583,7 @@ class RiskManager:
 
         logger.info(f"Closed {position.side} position for {position.symbol} at {exit_price} "
                    f"P&L: {position.realized_pnl:.2f} Reason: {reason}")
+        self.save_risk_state()
 
     def close_all_positions(self, current_prices: Dict[str, float]):
         """Close all open positions (emergency stop)"""
