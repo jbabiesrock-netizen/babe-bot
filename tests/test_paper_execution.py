@@ -491,3 +491,197 @@ def test_invalid_price_age_limit_blocks_execution(
     assert manager.positions[0] is eth
     assert manager.daily_trades == 1
     assert manager.total_trades == 0
+
+
+@pytest.mark.parametrize(
+    "signal_type",
+    [
+        pytest.param(SignalType.BUY, id="buy"),
+        pytest.param(SignalType.SELL, id="sell"),
+    ],
+)
+@pytest.mark.parametrize(
+    "market_price",
+    [
+        pytest.param(98.0, id="market-below-entry"),
+        pytest.param(102.0, id="market-above-entry"),
+    ],
+)
+def test_excessive_entry_price_deviation_blocks_entry_but_updates_positions(
+    bot, monkeypatch, signal_type, market_price
+):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = 180
+    bot.config["paper_max_entry_deviation_fraction"] = 0.005
+
+    manager = bot.risk_manager
+    eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
+    assert eth is not None
+
+    fresh_index = pd.DatetimeIndex([now - pd.Timedelta(seconds=30)])
+    bot.price_data["ETH/USD"] = pd.DataFrame(
+        {"close": [101.0]}, index=fresh_index
+    )
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [market_price]}, index=fresh_index
+    )
+
+    signal = make_signal(
+        signal_type,
+        timestamp=now.to_pydatetime(),
+    )
+
+    bot.execute_paper_signals([signal])
+
+    assert eth.status == "open"
+    assert eth.unrealized_pnl == pytest.approx(
+        (101.0 - eth.entry_price) * eth.size
+    )
+    assert not any(p.symbol == "BTC/USD" for p in manager.positions), (
+        "An entry opened despite exceeding the configured price deviation"
+    )
+    assert len(manager.positions) == 1
+    assert manager.daily_trades == 1
+    assert manager.total_trades == 0
+
+
+@pytest.mark.parametrize("signal_type", [SignalType.BUY, SignalType.SELL])
+@pytest.mark.parametrize(
+    "market_price,limit,accepted",
+    [
+        pytest.param(100.0, 0.005, True, id="exact-match"),
+        pytest.param(100.25, 0.005, True, id="inside-upper"),
+        pytest.param(99.75, 0.005, True, id="inside-lower"),
+        pytest.param(100.5, 0.005, True, id="exact-upper-limit"),
+        pytest.param(99.5, 0.005, True, id="exact-lower-limit"),
+        pytest.param(100.5001, 0.005, False, id="above-upper-limit"),
+        pytest.param(99.4999, 0.005, False, id="below-lower-limit"),
+        pytest.param(100.0, 0.0, True, id="zero-limit-match"),
+        pytest.param(100.0001, 0.0, False, id="zero-limit-mismatch"),
+    ],
+)
+def test_paper_entry_deviation_policy(
+    bot, monkeypatch, signal_type, market_price, limit, accepted
+):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = 180
+    bot.config["paper_max_entry_deviation_fraction"] = limit
+
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [market_price]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
+    )
+    signal = make_signal(
+        signal_type, timestamp=now.to_pydatetime()
+    )
+    original_levels = (
+        signal.entry_price,
+        signal.stop_loss,
+        signal.take_profit,
+    )
+
+    bot.execute_paper_signals([signal])
+
+    manager = bot.risk_manager
+    assert len(manager.positions) == int(accepted)
+    assert manager.daily_trades == int(accepted)
+    assert (
+        signal.entry_price,
+        signal.stop_loss,
+        signal.take_profit,
+    ) == original_levels
+
+    if accepted:
+        position = manager.positions[0]
+        assert position.status == "open"
+        assert (
+            position.entry_price,
+            position.stop_loss,
+            position.take_profit,
+        ) == original_levels
+        assert position.side == (
+            "buy" if signal_type == SignalType.BUY else "sell"
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("invalid", id="text"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+        pytest.param(-0.01, id="negative"),
+        pytest.param(1.0, id="one"),
+        pytest.param(2.0, id="above-one"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="positive-infinity"),
+        pytest.param(float("-inf"), id="negative-infinity"),
+    ],
+)
+def test_invalid_entry_deviation_limit_blocks_entries_but_updates_positions(
+    bot, monkeypatch, invalid_limit
+):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = 180
+    bot.config["paper_max_entry_deviation_fraction"] = invalid_limit
+
+    manager = bot.risk_manager
+    eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
+    assert eth is not None
+
+    fresh_index = pd.DatetimeIndex([now - pd.Timedelta(seconds=30)])
+    for symbol, price in (("ETH/USD", 101.0), ("BTC/USD", 100.0)):
+        bot.price_data[symbol] = pd.DataFrame(
+            {"close": [price]}, index=fresh_index
+        )
+
+    bot.execute_paper_signals([
+        make_signal(timestamp=now.to_pydatetime())
+    ])
+
+    assert eth.status == "open"
+    assert eth.unrealized_pnl == pytest.approx(
+        (101.0 - eth.entry_price) * eth.size
+    )
+    assert len(manager.positions) == 1
+    assert manager.positions[0] is eth
+    assert manager.daily_trades == 1
+    assert manager.total_trades == 0
+
+
+def test_deviation_rejection_does_not_block_another_eligible_entry(
+    bot, monkeypatch
+):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = 180
+    bot.config["paper_max_entry_deviation_fraction"] = 0.005
+
+    fresh_index = pd.DatetimeIndex([now - pd.Timedelta(seconds=30)])
+    for symbol, price in (("BTC/USD", 102.0), ("SOL/USD", 100.25)):
+        bot.price_data[symbol] = pd.DataFrame(
+            {"close": [price]}, index=fresh_index
+        )
+
+    rejected_signal = make_signal(timestamp=now.to_pydatetime())
+    eligible_signal = make_signal(timestamp=now.to_pydatetime())
+    eligible_signal.symbol = "SOL/USD"
+
+    bot.execute_paper_signals([rejected_signal, eligible_signal])
+
+    manager = bot.risk_manager
+    assert len(manager.positions) == 1
+    position = manager.positions[0]
+    assert position.symbol == "SOL/USD"
+    assert position.status == "open"
+    assert position.entry_price == 100
+    assert manager.daily_trades == 1
+    assert manager.total_trades == 0

@@ -782,6 +782,23 @@ class QuotexTradingBot:
             logger.error("Paper entries blocked: invalid signal age limit.")
             return
 
+        # Entry deviation policy does not interrupt position updates.
+        try:
+            raw_deviation_limit = self.config.get(
+                "paper_max_entry_deviation_fraction", 0.005
+            )
+            if isinstance(raw_deviation_limit, bool):
+                raise ValueError("Deviation limit must not be boolean")
+            max_entry_deviation = float(raw_deviation_limit)
+            if (
+                not np.isfinite(max_entry_deviation)
+                or not 0 <= max_entry_deviation < 1
+            ):
+                raise ValueError("Deviation limit must be in [0, 1)")
+        except (TypeError, ValueError, OverflowError):
+            logger.error("Paper entries blocked: invalid entry deviation limit.")
+            return
+
         # Open simulated positions for approved signals.
         for signal in signals:
             try:
@@ -821,6 +838,32 @@ class QuotexTradingBot:
                 if signal.signal_type == SignalType.BUY
                 else "sell"
             )
+
+            try:
+                if isinstance(signal.entry_price, bool):
+                    raise ValueError("Entry price must not be boolean")
+                entry_price = float(signal.entry_price)
+                if not np.isfinite(entry_price) or entry_price <= 0:
+                    raise ValueError("Entry price must be finite and positive")
+
+                market_price = current_prices[signal.symbol]
+                deviation = abs(market_price - entry_price) / entry_price
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(
+                    "Paper entry skipped for %s: invalid signal entry price",
+                    signal.symbol,
+                )
+                continue
+
+            if not np.isfinite(deviation) or deviation > max_entry_deviation:
+                logger.warning(
+                    "Paper entry skipped for %s: price deviation %.6f "
+                    "exceeds limit %.6f",
+                    signal.symbol,
+                    deviation,
+                    max_entry_deviation,
+                )
+                continue
 
             position = self.risk_manager.open_position(
                 symbol=signal.symbol,
