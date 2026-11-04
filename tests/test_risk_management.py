@@ -464,3 +464,41 @@ def test_daily_loss_entry_check_uses_daily_starting_equity():
         f"{entry_reason}"
     )
     assert "Daily loss limit" in entry_reason
+
+
+def test_unrealized_loss_and_drawdown_restore_after_price_update(tmp_path):
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+
+    manager = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+
+    position = manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110
+    )
+    assert position is not None
+
+    manager.update_positions({"BTC/USDT": 96})
+
+    assert position.status == "open"
+    assert position.unrealized_pnl == pytest.approx(-40)
+    assert manager.max_drawdown > 0
+
+    expected_equity = manager.get_risk_metrics().total_balance
+    expected_drawdown = manager.max_drawdown
+
+    restarted = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+
+    assert len(restarted.positions) == 1
+    assert restarted.positions[0].unrealized_pnl == pytest.approx(-40)
+    assert restarted.get_risk_metrics().total_balance == pytest.approx(
+        expected_equity
+    )
+    assert restarted.max_drawdown == pytest.approx(expected_drawdown)

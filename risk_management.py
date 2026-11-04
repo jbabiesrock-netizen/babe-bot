@@ -410,6 +410,11 @@ class RiskManager:
 
     def update_positions(self, current_prices: Dict[str, float]):
         """Update all open positions with current prices"""
+        has_price_update = any(
+            p.status == "open" and p.symbol in current_prices
+            for p in self.positions
+        )
+
         for position in self.positions[:]:
             if position.status != 'open':
                 continue
@@ -466,6 +471,9 @@ class RiskManager:
 
                 if should_close:
                     self.close_position(position, current_price, close_reason)
+
+        if has_price_update:
+            self.save_risk_state()
 
     def close_position(self, position: Position, exit_price: float, reason: str):
         """Close a trading position"""
