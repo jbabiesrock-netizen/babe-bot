@@ -447,3 +447,20 @@ def test_closed_trade_and_performance_restore_after_restart(tmp_path):
     assert restarted.total_trades == 1
     assert restarted.winning_trades == 1
     assert restarted.total_profit == pytest.approx(50)
+
+
+def test_daily_loss_entry_check_uses_daily_starting_equity():
+    manager = RiskManager(initial_balance=15000)
+    manager.daily_starting_equity = 10000
+    manager.current_balance = 9400
+
+    should_stop, stop_reason = manager.should_stop_trading()
+    can_open, entry_reason = manager.can_open_position("BTC/USDT", "buy")
+
+    assert should_stop is True
+    assert "Daily loss limit" in stop_reason
+    assert can_open is False, (
+        "Entry check allowed trading after the daily loss limit: "
+        f"{entry_reason}"
+    )
+    assert "Daily loss limit" in entry_reason

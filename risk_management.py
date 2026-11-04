@@ -301,7 +301,7 @@ class RiskManager:
 
         # Check daily loss limit using today's realized P&L
         daily_pnl = self.get_risk_metrics().daily_pnl
-        daily_loss_limit = self.initial_balance * self.max_daily_loss
+        daily_loss_limit = self.daily_starting_equity * self.max_daily_loss
 
         if daily_pnl <= -daily_loss_limit:
             return False, f"Daily loss limit reached: {abs(daily_pnl):.2f}"
