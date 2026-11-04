@@ -253,20 +253,28 @@ class RiskManager:
             daily_trades = int(state["daily_trades"])
             daily_loss = float(state["daily_loss"])
         except (KeyError, TypeError, ValueError) as e:
-            logger.warning(f"Could not restore daily risk state: {e}")
-            return
+            message = "Cannot safely restore risk state: invalid daily state"
+            logger.error(f"{message}: {e}")
+            raise RuntimeError(message) from e
 
+        today = datetime.now().date()
         if (
-            saved_date != datetime.now().date()
-            or not np.isfinite(starting_equity)
+            not np.isfinite(starting_equity)
             or starting_equity <= 0
             or daily_trades < 0
             or not np.isfinite(daily_loss)
+            or saved_date > today
         ):
-            logger.warning("Saved daily state is invalid or from another day.")
-            if account_restored:
-                # New day: today's baseline is the restored equity
-                self.daily_starting_equity = self.get_risk_metrics().total_balance
+            message = "Cannot safely restore risk state: invalid daily state"
+            logger.error(message)
+            raise RuntimeError(message)
+
+        if saved_date < today:
+            self.daily_starting_equity = self.get_risk_metrics().total_balance
+            self.daily_trades = 0
+            self.daily_loss = 0.0
+            self.last_reset = today
+            logger.info("Account restored; daily metrics reset for today.")
             return
 
         self.last_reset = saved_date

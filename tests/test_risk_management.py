@@ -654,3 +654,110 @@ def test_invalid_account_state_blocks_initialization(tmp_path, damage):
 
     assert state_file.read_text(encoding="utf-8") == contents
     assert not history_file.exists()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("date", "not-a-date"),
+        ("daily_starting_equity", None),
+        ("daily_starting_equity", 0),
+        ("daily_starting_equity", -100),
+        ("daily_starting_equity", "NaN"),
+        ("daily_trades", -1),
+        ("daily_trades", "invalid"),
+        ("daily_loss", "NaN"),
+        ("daily_loss", "Infinity"),
+    ],
+)
+def test_invalid_daily_state_blocks_initialization(tmp_path, field, value):
+    import json
+
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+    manager = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+    manager.save_risk_state()
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    state[field] = value
+    contents = json.dumps(state)
+    state_file.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Cannot safely restore risk state.*invalid daily state",
+    ):
+        RiskManager(
+            initial_balance=10000,
+            risk_state_file=str(state_file),
+            trade_history_file=str(history_file),
+        )
+
+    assert state_file.read_text(encoding="utf-8") == contents
+
+
+def test_previous_day_state_restores_account_and_resets_daily_metrics(tmp_path):
+    import json
+    from datetime import datetime, timedelta
+
+    state_file = tmp_path / "risk_state.json"
+    kwargs = {
+        "initial_balance": 10000,
+        "risk_state_file": str(state_file),
+        "trade_history_file": str(tmp_path / "trade_history.csv"),
+    }
+    manager = RiskManager(**kwargs)
+    position = manager.open_position("BTC/USDT", "buy", 100, 95, 110)
+    assert position is not None
+    manager.update_positions({"BTC/USDT": 96})
+
+    expected_equity = manager.get_risk_metrics().total_balance
+    today = datetime.now().date()
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    state["date"] = (today - timedelta(days=1)).isoformat()
+    state["daily_trades"] = 7
+    state["daily_loss"] = 25
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    restarted = RiskManager(**kwargs)
+
+    assert restarted.current_balance == pytest.approx(manager.current_balance)
+    assert len(restarted.positions) == 1
+    assert restarted.positions[0].unrealized_pnl == pytest.approx(-40)
+    assert restarted.max_drawdown == pytest.approx(manager.max_drawdown)
+    assert restarted.last_reset == today
+    assert restarted.daily_starting_equity == pytest.approx(expected_equity)
+    assert restarted.daily_trades == 0
+    assert restarted.daily_loss == pytest.approx(0)
+    assert restarted.get_risk_metrics().daily_pnl == pytest.approx(0)
+
+
+def test_future_dated_state_blocks_initialization(tmp_path):
+    import json
+    from datetime import datetime, timedelta
+
+    state_file = tmp_path / "risk_state.json"
+    kwargs = {
+        "initial_balance": 10000,
+        "risk_state_file": str(state_file),
+        "trade_history_file": str(tmp_path / "trade_history.csv"),
+    }
+    manager = RiskManager(**kwargs)
+    manager.save_risk_state()
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    state["date"] = (datetime.now().date() + timedelta(days=1)).isoformat()
+    contents = json.dumps(state)
+    state_file.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Cannot safely restore risk state.*invalid daily state",
+    ):
+        RiskManager(**kwargs)
+
+    assert state_file.read_text(encoding="utf-8") == contents
