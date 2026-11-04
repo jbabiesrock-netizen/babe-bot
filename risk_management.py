@@ -213,8 +213,12 @@ class RiskManager:
             logger.info("No saved risk state found. Starting fresh.")
             return
         except (OSError, ValueError) as e:  # JSONDecodeError is a ValueError
-            logger.warning(f"Could not read risk state: {e}")
-            return
+            message = (
+                f"Cannot safely restore risk state from "
+                f"{self.risk_state_file}: {e}"
+            )
+            logger.error(message)
+            raise RuntimeError(message) from e
 
         account_restored = self._restore_account_state(state)
 

@@ -502,3 +502,21 @@ def test_unrealized_loss_and_drawdown_restore_after_price_update(tmp_path):
         expected_equity
     )
     assert restarted.max_drawdown == pytest.approx(expected_drawdown)
+
+
+def test_corrupt_state_blocks_initialization_and_preserves_file(tmp_path):
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+    corrupt_contents = '{"version": 2, "account":'
+
+    state_file.write_text(corrupt_contents, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Cannot safely restore risk state"):
+        RiskManager(
+            initial_balance=10000,
+            risk_state_file=str(state_file),
+            trade_history_file=str(history_file),
+        )
+
+    assert state_file.read_text(encoding="utf-8") == corrupt_contents
+    assert not history_file.exists()
