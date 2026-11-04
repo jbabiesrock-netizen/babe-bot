@@ -46,10 +46,14 @@ def make_signal(signal_type=SignalType.BUY):
     )
 
 
-def test_buy_signal_opens_paper_position(bot):
-    bot.price_data["BTC/USD"] = pd.DataFrame({
-        "close": [100.0]
-    })
+def test_buy_signal_opens_paper_position(bot, monkeypatch):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [100.0]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
+    )
 
     bot.execute_paper_signals([make_signal(SignalType.BUY)])
 
@@ -60,10 +64,14 @@ def test_buy_signal_opens_paper_position(bot):
     assert position.status == "open"
 
 
-def test_sell_signal_opens_paper_position(bot):
-    bot.price_data["BTC/USD"] = pd.DataFrame({
-        "close": [100.0]
-    })
+def test_sell_signal_opens_paper_position(bot, monkeypatch):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [100.0]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
+    )
 
     bot.execute_paper_signals([make_signal(SignalType.SELL)])
 
@@ -133,7 +141,10 @@ def test_failed_refresh_does_not_execute_against_cached_price(bot, monkeypatch):
     assert bot.risk_manager.total_trades == 0
 
 
-def test_missing_open_position_price_blocks_new_entries(bot):
+def test_missing_open_position_price_blocks_new_entries(bot, monkeypatch):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+
     manager = bot.risk_manager
     btc = manager.open_position("BTC/USD", "buy", 100, 95, 110)
     eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
@@ -141,8 +152,13 @@ def test_missing_open_position_price_blocks_new_entries(bot):
     assert eth is not None
 
     bot.price_data["BTC/USD"] = pd.DataFrame()
-    bot.price_data["ETH/USD"] = pd.DataFrame({"close": [101.0]})
-    bot.price_data["SOL/USD"] = pd.DataFrame({"close": [100.0]})
+    fresh_index = pd.DatetimeIndex([now - pd.Timedelta(seconds=30)])
+    bot.price_data["ETH/USD"] = pd.DataFrame(
+        {"close": [101.0]}, index=fresh_index
+    )
+    bot.price_data["SOL/USD"] = pd.DataFrame(
+        {"close": [100.0]}, index=fresh_index
+    )
 
     signal = make_signal()
     signal.symbol = "SOL/USD"
@@ -156,3 +172,110 @@ def test_missing_open_position_price_blocks_new_entries(bot):
         "A new entry was allowed while an existing position had no price"
     )
     assert manager.daily_trades == 2
+
+
+def test_stale_open_position_price_blocks_entries_without_stopping_fresh_updates(bot, monkeypatch):
+    manager = bot.risk_manager
+    btc = manager.open_position("BTC/USD", "buy", 100, 95, 110)
+    eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
+    assert btc is not None
+    assert eth is not None
+
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [94.0]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(days=1)]),
+    )
+    bot.price_data["ETH/USD"] = pd.DataFrame(
+        {"close": [101.0]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
+    )
+    bot.price_data["SOL/USD"] = pd.DataFrame(
+        {"close": [100.0]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
+    )
+
+    signal = make_signal()
+    signal.symbol = "SOL/USD"
+
+    bot.execute_paper_signals([signal])
+
+    assert btc.status == "open", (
+        "A stale price was allowed to close the BTC position"
+    )
+    assert btc.unrealized_pnl == pytest.approx(0)
+    assert eth.status == "open"
+    assert eth.unrealized_pnl == pytest.approx(
+        (101.0 - eth.entry_price) * eth.size
+    )
+    assert not any(p.symbol == "SOL/USD" for p in manager.positions), (
+        "A new entry was allowed while an open position had only a stale price"
+    )
+    assert manager.total_trades == 0
+    assert manager.daily_trades == 2
+
+
+@pytest.mark.parametrize("price_case", ["missing", "stale", "no_timestamp"])
+def test_entry_requires_accepted_price(bot, monkeypatch, price_case):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+
+    if price_case == "missing":
+        bot.price_data["BTC/USD"] = pd.DataFrame()
+    elif price_case == "stale":
+        bot.price_data["BTC/USD"] = pd.DataFrame(
+            {"close": [100.0]},
+            index=pd.DatetimeIndex([now - pd.Timedelta(days=1)]),
+        )
+    else:
+        bot.price_data["BTC/USD"] = pd.DataFrame({"close": [100.0]})
+
+    assert not bot.risk_manager.positions
+
+    bot.execute_paper_signals([make_signal()])
+
+    assert not bot.risk_manager.positions, (
+        f"A new entry was allowed with {price_case} price data"
+    )
+    assert bot.risk_manager.daily_trades == 0
+
+
+@pytest.mark.parametrize(
+    "timestamp,accepted",
+    [
+        pytest.param("2026-01-01T12:00:00Z", True, id="age-zero"),
+        pytest.param("2026-01-01T11:57:00Z", True, id="exact-age-limit"),
+        pytest.param(
+            "2026-01-01T11:56:59.999Z", False, id="just-too-old"
+        ),
+        pytest.param(
+            "2026-01-01T12:00:00.001Z", False, id="future"
+        ),
+        pytest.param(None, False, id="missing-timestamp"),
+        pytest.param(
+            "2026-01-01T11:59:30", True, id="naive-utc"
+        ),
+        pytest.param(
+            "2026-01-01T06:59:30-05:00", True, id="other-timezone"
+        ),
+    ],
+)
+def test_paper_price_timestamp_policy(bot, monkeypatch, timestamp, accepted):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+
+    candle_time = pd.NaT if timestamp is None else pd.Timestamp(timestamp)
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [100.0]},
+        index=pd.DatetimeIndex([candle_time]),
+    )
+
+    bot.execute_paper_signals([make_signal()])
+
+    assert len(bot.risk_manager.positions) == int(accepted)
+    assert bot.risk_manager.daily_trades == int(accepted)

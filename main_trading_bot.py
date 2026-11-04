@@ -683,6 +683,10 @@ class QuotexTradingBot:
                        f"SL: {signal.stop_loss:.6f} | "
                        f"TP: {signal.take_profit:.6f} | "
                        f"Reason: {signal.reasoning}")
+    def _paper_now(self):
+        """Return the execution clock in UTC; replaceable in tests."""
+        return pd.Timestamp.now(tz="UTC")
+
     def execute_paper_signals(self, signals: List[TradingSignal]):
         """Execute approved signals in the local paper-trading simulator."""
 
@@ -691,17 +695,54 @@ class QuotexTradingBot:
             logger.error("Paper execution blocked: paper_trading is disabled.")
             return
 
-        # Get the latest available market prices.
+        # Accept only valid prices with usable, recent candle timestamps.
         current_prices = {}
+        now = self._paper_now()
+
+        try:
+            max_age_seconds = float(
+                self.config.get("paper_max_price_age_seconds", 180)
+            )
+            if not np.isfinite(max_age_seconds) or max_age_seconds <= 0:
+                raise ValueError("Price age limit must be finite and positive")
+        except (TypeError, ValueError):
+            logger.error("Paper execution blocked: invalid price age limit.")
+            return
 
         for symbol, df in self.price_data.items():
-            if isinstance(df, pd.DataFrame) and not df.empty:
-                try:
-                    price = float(df["close"].iloc[-1])
-                    if np.isfinite(price) and price > 0:
-                        current_prices[symbol] = price
-                except (KeyError, TypeError, ValueError):
-                    logger.warning("Could not read latest price for %s", symbol)
+            if not isinstance(df, pd.DataFrame) or df.empty:
+                continue
+
+            if not isinstance(df.index, pd.DatetimeIndex):
+                logger.warning("Paper price rejected for %s: no datetime index", symbol)
+                continue
+
+            try:
+                timestamp = df.index[-1]
+                if pd.isna(timestamp):
+                    logger.warning("Paper price rejected for %s: missing timestamp", symbol)
+                    continue
+
+                # The existing fetch method produces naive UTC epoch timestamps.
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.tz_localize("UTC")
+                else:
+                    timestamp = timestamp.tz_convert("UTC")
+
+                age_seconds = (now - timestamp).total_seconds()
+                if not 0 <= age_seconds <= max_age_seconds:
+                    logger.warning(
+                        "Paper price rejected for %s: timestamp age %.3f seconds",
+                        symbol,
+                        age_seconds,
+                    )
+                    continue
+
+                price = float(df["close"].iloc[-1])
+                if np.isfinite(price) and price > 0:
+                    current_prices[symbol] = price
+            except (KeyError, TypeError, ValueError, OverflowError):
+                logger.warning("Could not read latest price for %s", symbol)
 
         # Update existing simulated positions first.
         self.risk_manager.update_positions(current_prices)
@@ -729,6 +770,13 @@ class QuotexTradingBot:
 
         # Open simulated positions for approved signals.
         for signal in signals:
+            if signal.symbol not in current_prices:
+                logger.warning(
+                    "Paper entry skipped for %s: no accepted current price",
+                    signal.symbol,
+                )
+                continue
+
             side = (
                 "buy"
                 if signal.signal_type == SignalType.BUY
