@@ -156,6 +156,10 @@ class QuotexTradingBot:
             trade_history_file=os.path.join(
                 os.path.dirname(os.path.abspath(__file__)),
                 "trade_history.csv"
+            ),
+            risk_state_file=os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "risk_state.json"
             )
         )
 
