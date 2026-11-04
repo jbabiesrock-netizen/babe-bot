@@ -520,3 +520,38 @@ def test_corrupt_state_blocks_initialization_and_preserves_file(tmp_path):
 
     assert state_file.read_text(encoding="utf-8") == corrupt_contents
     assert not history_file.exists()
+
+
+@pytest.mark.parametrize("contents", ["[]", "null", '"invalid"', "42"])
+def test_non_object_state_blocks_initialization(tmp_path, contents):
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+    state_file.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Cannot safely restore risk state"):
+        RiskManager(
+            initial_balance=10000,
+            risk_state_file=str(state_file),
+            trade_history_file=str(history_file),
+        )
+
+    assert state_file.read_text(encoding="utf-8") == contents
+
+
+def test_missing_state_allows_fresh_paper_account(tmp_path):
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+    assert not state_file.exists()
+
+    manager = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+
+    assert manager.current_balance == pytest.approx(10000)
+    assert manager.daily_starting_equity == pytest.approx(10000)
+    assert manager.positions == []
+    assert manager.closed_positions == []
+    assert manager.daily_trades == 0
+    assert manager.total_trades == 0

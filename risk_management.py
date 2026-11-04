@@ -220,6 +220,14 @@ class RiskManager:
             logger.error(message)
             raise RuntimeError(message) from e
 
+        if not isinstance(state, dict):
+            message = (
+                f"Cannot safely restore risk state from "
+                f"{self.risk_state_file}: expected a JSON object"
+            )
+            logger.error(message)
+            raise RuntimeError(message)
+
         account_restored = self._restore_account_state(state)
 
         try:
