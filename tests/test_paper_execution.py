@@ -7,6 +7,10 @@ from main_trading_bot import (
     QuotexTradingBot,
     SignalType,
     TradingSignal,
+    TradingStrategy,
+)
+
+
 @pytest.fixture
 def bot(tmp_path, monkeypatch):
     monkeypatch.setattr(
@@ -38,9 +42,6 @@ def bot(tmp_path, monkeypatch):
     )
     assert instance.risk_manager.positions == []
     return instance
-  )
-    return instance
-
 
 def make_signal(signal_type=SignalType.BUY, timestamp=None):
     if signal_type == SignalType.BUY:
