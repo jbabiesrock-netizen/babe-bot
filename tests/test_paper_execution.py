@@ -390,3 +390,104 @@ def test_stale_signal_preserves_position_updates_and_fresh_entries(bot, monkeypa
     assert len(sol_positions) == 1
     assert sol_positions[0].status == "open"
     assert manager.daily_trades == 2
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("invalid", id="text"),
+        pytest.param(0, id="zero"),
+        pytest.param(-1, id="negative"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="positive-infinity"),
+        pytest.param(float("-inf"), id="negative-infinity"),
+    ],
+)
+def test_invalid_signal_age_limit_blocks_entries_but_updates_positions(
+    bot, monkeypatch, invalid_limit
+):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = invalid_limit
+
+    manager = bot.risk_manager
+    eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
+    assert eth is not None
+
+    fresh_index = pd.DatetimeIndex([now - pd.Timedelta(seconds=30)])
+    bot.price_data["ETH/USD"] = pd.DataFrame(
+        {"close": [101.0]}, index=fresh_index
+    )
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [100.0]}, index=fresh_index
+    )
+
+    signal = make_signal(timestamp=now.to_pydatetime())
+
+    bot.execute_paper_signals([signal])
+
+    assert eth.status == "open"
+    assert eth.unrealized_pnl == pytest.approx(
+        (101.0 - eth.entry_price) * eth.size
+    )
+    assert len(manager.positions) == 1
+    assert manager.positions[0] is eth
+    assert manager.daily_trades == 1
+    assert manager.total_trades == 0
+
+
+@pytest.mark.parametrize(
+    "invalid_limit",
+    [
+        pytest.param(None, id="none"),
+        pytest.param("invalid", id="text"),
+        pytest.param(0, id="zero"),
+        pytest.param(-1, id="negative"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="positive-infinity"),
+        pytest.param(float("-inf"), id="negative-infinity"),
+    ],
+)
+def test_invalid_price_age_limit_blocks_execution(
+    bot, monkeypatch, invalid_limit
+):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = invalid_limit
+    bot.config["paper_max_signal_age_seconds"] = 180
+
+    manager = bot.risk_manager
+    eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
+    assert eth is not None
+
+    fresh_index = pd.DatetimeIndex([now - pd.Timedelta(seconds=30)])
+    bot.price_data["ETH/USD"] = pd.DataFrame(
+        {"close": [94.0]}, index=fresh_index
+    )
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [100.0]}, index=fresh_index
+    )
+
+    update_calls = []
+    original_update = manager.update_positions
+
+    def record_update(prices):
+        update_calls.append(dict(prices))
+        return original_update(prices)
+
+    monkeypatch.setattr(manager, "update_positions", record_update)
+
+    signal = make_signal(timestamp=now.to_pydatetime())
+    bot.execute_paper_signals([signal])
+
+    assert update_calls == [], (
+        "Positions were updated despite an invalid price freshness policy"
+    )
+    assert eth.status == "open"
+    assert eth.unrealized_pnl == pytest.approx(0)
+    assert len(manager.positions) == 1
+    assert manager.positions[0] is eth
+    assert manager.daily_trades == 1
+    assert manager.total_trades == 0
