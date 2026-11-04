@@ -496,7 +496,7 @@ class QuotexTradingBot:
             entry_price=entry_price,
             stop_loss=stop_loss,
             take_profit=take_profit,
-            timestamp=datetime.now(),
+            timestamp=self._paper_now().to_pydatetime(),
             reasoning=reasoning
         )
 
@@ -768,8 +768,47 @@ class QuotexTradingBot:
             )
             return
 
+        # Signal-age policy affects entries, not existing-position updates.
+        try:
+            max_signal_age_seconds = float(
+                self.config.get("paper_max_signal_age_seconds", 180)
+            )
+            if (
+                not np.isfinite(max_signal_age_seconds)
+                or max_signal_age_seconds <= 0
+            ):
+                raise ValueError("Signal age limit must be finite and positive")
+        except (TypeError, ValueError):
+            logger.error("Paper entries blocked: invalid signal age limit.")
+            return
+
         # Open simulated positions for approved signals.
         for signal in signals:
+            try:
+                if not isinstance(signal.timestamp, (datetime, pd.Timestamp)):
+                    raise ValueError("Signal timestamp must be a datetime")
+
+                signal_time = pd.Timestamp(signal.timestamp)
+                if pd.isna(signal_time) or signal_time.tzinfo is None:
+                    raise ValueError("Signal timestamp must be timezone-aware")
+
+                signal_time = signal_time.tz_convert("UTC")
+                signal_age_seconds = (now - signal_time).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(
+                    "Paper entry skipped for %s: invalid signal timestamp",
+                    signal.symbol,
+                )
+                continue
+
+            if not 0 <= signal_age_seconds <= max_signal_age_seconds:
+                logger.warning(
+                    "Paper entry skipped for %s: signal age %.3f seconds",
+                    signal.symbol,
+                    signal_age_seconds,
+                )
+                continue
+
             if signal.symbol not in current_prices:
                 logger.warning(
                     "Paper entry skipped for %s: no accepted current price",

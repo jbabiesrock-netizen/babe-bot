@@ -27,7 +27,7 @@ def bot(tmp_path, monkeypatch):
     return instance
 
 
-def make_signal(signal_type=SignalType.BUY):
+def make_signal(signal_type=SignalType.BUY, timestamp=None):
     if signal_type == SignalType.BUY:
         entry, stop, target = 100, 95, 110
     else:
@@ -41,7 +41,11 @@ def make_signal(signal_type=SignalType.BUY):
         entry_price=entry,
         stop_loss=stop,
         take_profit=target,
-        timestamp=pd.Timestamp.now().to_pydatetime(),
+        timestamp=(
+            pd.Timestamp.now(tz="UTC").to_pydatetime()
+            if timestamp is None
+            else timestamp
+        ),
         reasoning="Paper execution test",
     )
 
@@ -55,7 +59,7 @@ def test_buy_signal_opens_paper_position(bot, monkeypatch):
         index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
     )
 
-    bot.execute_paper_signals([make_signal(SignalType.BUY)])
+    bot.execute_paper_signals([make_signal(SignalType.BUY, timestamp=now.to_pydatetime())])
 
     assert len(bot.risk_manager.positions) == 1
     position = bot.risk_manager.positions[0]
@@ -73,7 +77,7 @@ def test_sell_signal_opens_paper_position(bot, monkeypatch):
         index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
     )
 
-    bot.execute_paper_signals([make_signal(SignalType.SELL)])
+    bot.execute_paper_signals([make_signal(SignalType.SELL, timestamp=now.to_pydatetime())])
 
     assert len(bot.risk_manager.positions) == 1
     assert bot.risk_manager.positions[0].side == "sell"
@@ -160,7 +164,7 @@ def test_missing_open_position_price_blocks_new_entries(bot, monkeypatch):
         {"close": [100.0]}, index=fresh_index
     )
 
-    signal = make_signal()
+    signal = make_signal(timestamp=now.to_pydatetime())
     signal.symbol = "SOL/USD"
 
     bot.execute_paper_signals([signal])
@@ -198,7 +202,7 @@ def test_stale_open_position_price_blocks_entries_without_stopping_fresh_updates
         index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
     )
 
-    signal = make_signal()
+    signal = make_signal(timestamp=now.to_pydatetime())
     signal.symbol = "SOL/USD"
 
     bot.execute_paper_signals([signal])
@@ -236,7 +240,7 @@ def test_entry_requires_accepted_price(bot, monkeypatch, price_case):
 
     assert not bot.risk_manager.positions
 
-    bot.execute_paper_signals([make_signal()])
+    bot.execute_paper_signals([make_signal(timestamp=now.to_pydatetime())])
 
     assert not bot.risk_manager.positions, (
         f"A new entry was allowed with {price_case} price data"
@@ -275,7 +279,114 @@ def test_paper_price_timestamp_policy(bot, monkeypatch, timestamp, accepted):
         index=pd.DatetimeIndex([candle_time]),
     )
 
-    bot.execute_paper_signals([make_signal()])
+    bot.execute_paper_signals([make_signal(timestamp=now.to_pydatetime())])
 
     assert len(bot.risk_manager.positions) == int(accepted)
     assert bot.risk_manager.daily_trades == int(accepted)
+
+
+def test_stale_signal_does_not_open_position_with_fresh_price(bot, monkeypatch):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = 180
+
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [100.0]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
+    )
+
+    signal = make_signal()
+    signal.timestamp = (now - pd.Timedelta(days=1)).to_pydatetime()
+
+    bot.execute_paper_signals([signal])
+
+    assert not bot.risk_manager.positions, (
+        "A stale signal opened a position despite having a fresh market price"
+    )
+    assert bot.risk_manager.daily_trades == 0
+
+
+@pytest.mark.parametrize(
+    "timestamp,accepted",
+    [
+        pytest.param("2026-01-01T12:00:00Z", True, id="age-zero"),
+        pytest.param("2026-01-01T11:57:00Z", True, id="exact-age-limit"),
+        pytest.param(
+            "2026-01-01T11:56:59.999Z", False, id="just-too-old"
+        ),
+        pytest.param(
+            "2026-01-01T12:00:00.001Z", False, id="future"
+        ),
+        pytest.param(None, False, id="missing"),
+        pytest.param(pd.NaT, False, id="nat"),
+        pytest.param(
+            "2026-01-01T11:59:30", False, id="naive"
+        ),
+        pytest.param(
+            "2026-01-01T06:59:30-05:00", True, id="other-timezone"
+        ),
+        pytest.param("not-a-timestamp", False, id="malformed"),
+        pytest.param(123, False, id="numeric"),
+    ],
+)
+def test_paper_signal_timestamp_policy(bot, monkeypatch, timestamp, accepted):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = 180
+
+    bot.price_data["BTC/USD"] = pd.DataFrame(
+        {"close": [100.0]},
+        index=pd.DatetimeIndex([now - pd.Timedelta(seconds=30)]),
+    )
+
+    signal = make_signal(timestamp=now.to_pydatetime())
+    if isinstance(timestamp, str) and timestamp != "not-a-timestamp":
+        signal.timestamp = pd.Timestamp(timestamp).to_pydatetime()
+    else:
+        signal.timestamp = timestamp
+
+    bot.execute_paper_signals([signal])
+
+    assert len(bot.risk_manager.positions) == int(accepted)
+    assert bot.risk_manager.daily_trades == int(accepted)
+
+
+def test_stale_signal_preserves_position_updates_and_fresh_entries(bot, monkeypatch):
+    now = pd.Timestamp("2026-01-01T12:00:00Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+    bot.config["paper_max_price_age_seconds"] = 180
+    bot.config["paper_max_signal_age_seconds"] = 180
+
+    manager = bot.risk_manager
+    eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
+    assert eth is not None
+
+    fresh_index = pd.DatetimeIndex([now - pd.Timedelta(seconds=30)])
+    for symbol, price in (
+        ("ETH/USD", 101.0),
+        ("BTC/USD", 100.0),
+        ("SOL/USD", 100.0),
+    ):
+        bot.price_data[symbol] = pd.DataFrame(
+            {"close": [price]}, index=fresh_index
+        )
+
+    stale_signal = make_signal(
+        timestamp=(now - pd.Timedelta(days=1)).to_pydatetime()
+    )
+    fresh_signal = make_signal(timestamp=now.to_pydatetime())
+    fresh_signal.symbol = "SOL/USD"
+
+    bot.execute_paper_signals([stale_signal, fresh_signal])
+
+    assert eth.status == "open"
+    assert eth.unrealized_pnl == pytest.approx(
+        (101.0 - eth.entry_price) * eth.size
+    )
+    assert not any(p.symbol == "BTC/USD" for p in manager.positions)
+    sol_positions = [p for p in manager.positions if p.symbol == "SOL/USD"]
+    assert len(sol_positions) == 1
+    assert sol_positions[0].status == "open"
+    assert manager.daily_trades == 2
