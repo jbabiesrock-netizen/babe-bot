@@ -610,49 +610,69 @@ class QuotexTradingBot:
         return observations
 
     async def analyze_symbol(self, symbol: str) -> List[TradingSignal]:
-        """Analyze a single symbol for trading signals"""
+        """Analyze a symbol using completed candles only."""
         signals = []
 
         # Do not reuse a previous refresh's data for paper execution.
         self.price_data[symbol] = pd.DataFrame()
 
         try:
-            df = await self.fetch_market_data(symbol, limit=200)
-            if df is None or len(df) < 50:
+            # Fetch extra candles to retain sufficient completed history.
+            raw_df = await self.fetch_market_data(symbol, limit=202)
+
+            if raw_df is None or len(raw_df) < 50:
                 return signals
 
-            # Store for ATR calculations
-            self.price_data[symbol] = df
+            # Preserve raw market data for paper execution and ATR.
+            self.price_data[symbol] = raw_df
 
-            # Observe completed candles; observations do not create trade signals.
-            self.observe_candlestick_patterns(symbol, df)
+            # Record candlestick observations separately.
+            self.observe_candlestick_patterns(symbol, raw_df)
 
-            # Generate signals from different strategies
-            ma_signal = self.calculate_ma_crossover_signal(df, symbol)
-            if ma_signal:
-                signals.append(ma_signal)
+            # Strategies must only receive fully completed candles.
+            now = self._paper_now()
+            signal_df = get_completed_candles(
+                raw_df,
+                self.timeframe,
+                now=now,
+            )
 
-            rsi_signal = self.calculate_rsi_signal(df, symbol)
-            if rsi_signal:
-                signals.append(rsi_signal)
+            if signal_df.empty:
+                logger.info("No completed candles available for %s", symbol)
+                return signals
 
-            bollinger_signal = self.calculate_bollinger_breakout_signal(df, symbol)
-            if bollinger_signal:
-                signals.append(bollinger_signal)
+            # Signal timestamp = close time of the latest completed candle.
+            candle_timestamp = pd.Timestamp(signal_df.index[-1])
 
-            mean_reversion_signal = self.calculate_mean_reversion_signal(df, symbol)
-            if mean_reversion_signal:
-                signals.append(mean_reversion_signal)
+            if candle_timestamp.tzinfo is None:
+                candle_timestamp = candle_timestamp.tz_localize("UTC")
+            else:
+                candle_timestamp = candle_timestamp.tz_convert("UTC")
 
-            scalping_signal = self.calculate_scalping_signal(df, symbol)
-            if scalping_signal:
-                signals.append(scalping_signal)
+            signal_timestamp = (
+                candle_timestamp + pd.Timedelta(self.timeframe)
+            ).to_pydatetime()
+
+            # Generate strategy signals from completed candles.
+            strategies = [
+                self.calculate_ma_crossover_signal,
+                self.calculate_rsi_signal,
+                self.calculate_bollinger_breakout_signal,
+                self.calculate_mean_reversion_signal,
+                self.calculate_scalping_signal,
+            ]
+
+            for strategy in strategies:
+                signal = strategy(signal_df, symbol)
+
+                if signal:
+                    signal.timestamp = signal_timestamp
+                    signals.append(signal)
 
         except Exception as e:
             logger.error(f"Error analyzing {symbol}: {e}")
 
         return signals
-
     async def run_analysis(self):
         """Run analysis on all symbols"""
         all_signals = []

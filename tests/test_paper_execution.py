@@ -701,3 +701,133 @@ def test_deviation_rejection_does_not_block_another_eligible_entry(
     assert position.entry_price == 100
     assert manager.daily_trades == 1
     assert manager.total_trades == 0
+
+def test_analyze_symbol_uses_completed_candles_and_preserves_raw_data(
+    bot, monkeypatch
+):
+    import asyncio
+
+    now = pd.Timestamp("2026-01-01T12:02:30Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+
+    # 50 completed candles and one still-forming candle.
+    index = pd.date_range(
+        end="2026-01-01T12:02:00",
+        periods=51,
+        freq="min",
+    )
+
+    raw_df = pd.DataFrame(
+        {
+            "open": [100.0] * 51,
+            "high": [101.0] * 51,
+            "low": [99.0] * 51,
+            "close": [100.5] * 51,
+            "volume": [10.0] * 51,
+        },
+        index=index,
+    )
+
+    requested_limits = []
+
+    async def fake_fetch(symbol, limit=100):
+        requested_limits.append(limit)
+        return raw_df.copy()
+
+    monkeypatch.setattr(bot, "fetch_market_data", fake_fetch)
+    monkeypatch.setattr(
+        bot, "observe_candlestick_patterns", lambda symbol, df: []
+    )
+
+    received_frames = []
+
+    def fake_strategy(df, symbol):
+        received_frames.append(df.copy())
+        return None
+
+    monkeypatch.setattr(bot, "calculate_ma_crossover_signal", fake_strategy)
+    monkeypatch.setattr(bot, "calculate_rsi_signal", fake_strategy)
+    monkeypatch.setattr(
+        bot, "calculate_bollinger_breakout_signal", fake_strategy
+    )
+    monkeypatch.setattr(
+        bot, "calculate_mean_reversion_signal", fake_strategy
+    )
+    monkeypatch.setattr(bot, "calculate_scalping_signal", fake_strategy)
+
+    signals = asyncio.run(bot.analyze_symbol("BTC/USD"))
+
+    assert signals == []
+    assert requested_limits == [202]
+
+    # All five strategies received completed candles only.
+    assert len(received_frames) == 5
+    for frame in received_frames:
+        assert list(frame.index) == list(index[:50])
+        assert frame.index[-1] == index[49]
+
+    # Raw data, including the forming candle, remains available for execution.
+    assert len(bot.price_data["BTC/USD"]) == 51
+    assert bot.price_data["BTC/USD"].index[-1] == index[-1]
+
+def test_analyze_symbol_timestamps_signal_at_completed_candle_close(
+    bot, monkeypatch
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    now = pd.Timestamp("2026-01-01T12:02:30Z")
+    monkeypatch.setattr(bot, "_paper_now", lambda: now)
+
+    index = pd.date_range(
+        end="2026-01-01T12:02:00",
+        periods=51,
+        freq="min",
+    )
+
+    raw_df = pd.DataFrame(
+        {
+            "open": [100.0] * 51,
+            "high": [101.0] * 51,
+            "low": [99.0] * 51,
+            "close": [100.5] * 51,
+            "volume": [10.0] * 51,
+        },
+        index=index,
+    )
+
+    async def fake_fetch(symbol, limit=100):
+        return raw_df.copy()
+
+    monkeypatch.setattr(bot, "fetch_market_data", fake_fetch)
+    monkeypatch.setattr(
+        bot, "observe_candlestick_patterns", lambda symbol, df: []
+    )
+
+    signal = SimpleNamespace(timestamp=None)
+    strategy_calls = []
+
+    def fake_strategy(df, symbol):
+        strategy_calls.append(df.copy())
+        if len(strategy_calls) == 1:
+            return signal
+        return None
+
+    monkeypatch.setattr(bot, "calculate_ma_crossover_signal", fake_strategy)
+    monkeypatch.setattr(bot, "calculate_rsi_signal", fake_strategy)
+    monkeypatch.setattr(
+        bot, "calculate_bollinger_breakout_signal", fake_strategy
+    )
+    monkeypatch.setattr(
+        bot, "calculate_mean_reversion_signal", fake_strategy
+    )
+    monkeypatch.setattr(bot, "calculate_scalping_signal", fake_strategy)
+
+    signals = asyncio.run(bot.analyze_symbol("BTC/USD"))
+
+    assert signals == [signal]
+
+    # The last completed candle opened at 12:01 and closed at 12:02 UTC.
+    assert signal.timestamp == pd.Timestamp(
+        "2026-01-01T12:02:00Z"
+    ).to_pydatetime()
