@@ -131,3 +131,28 @@ def test_failed_refresh_does_not_execute_against_cached_price(bot, monkeypatch):
     )
     assert position.unrealized_pnl == pytest.approx(0)
     assert bot.risk_manager.total_trades == 0
+
+
+def test_missing_open_position_price_blocks_new_entries(bot):
+    manager = bot.risk_manager
+    btc = manager.open_position("BTC/USD", "buy", 100, 95, 110)
+    eth = manager.open_position("ETH/USD", "buy", 100, 95, 110)
+    assert btc is not None
+    assert eth is not None
+
+    bot.price_data["BTC/USD"] = pd.DataFrame()
+    bot.price_data["ETH/USD"] = pd.DataFrame({"close": [101.0]})
+    bot.price_data["SOL/USD"] = pd.DataFrame({"close": [100.0]})
+
+    signal = make_signal()
+    signal.symbol = "SOL/USD"
+
+    bot.execute_paper_signals([signal])
+
+    assert eth.unrealized_pnl == pytest.approx((101.0 - eth.entry_price) * eth.size)
+    assert btc.status == "open"
+    assert eth.status == "open"
+    assert not any(p.symbol == "SOL/USD" for p in manager.positions), (
+        "A new entry was allowed while an existing position had no price"
+    )
+    assert manager.daily_trades == 2

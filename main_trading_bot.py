@@ -713,6 +713,20 @@ class QuotexTradingBot:
             logger.warning("Paper trading paused by risk manager: %s", reason)
             return
 
+        # Do not increase exposure while an open position has no price.
+        missing_prices = sorted({
+            position.symbol
+            for position in self.risk_manager.positions
+            if position.status == "open"
+            and position.symbol not in current_prices
+        })
+        if missing_prices:
+            logger.warning(
+                "Paper entries paused: missing prices for open positions: %s",
+                ", ".join(missing_prices),
+            )
+            return
+
         # Open simulated positions for approved signals.
         for signal in signals:
             side = (
