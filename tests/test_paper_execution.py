@@ -10,9 +10,20 @@ from main_trading_bot import (
 
 
 @pytest.fixture
-def bot():
+def bot(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        QuotexTradingBot,
+        "initialize_exchange",
+        lambda self: None,
+    )
     instance = QuotexTradingBot()
     instance.config["paper_trading"] = True
+    instance.risk_manager.trade_history_file = str(
+        tmp_path / "trade_history.csv"
+    )
+    instance.risk_manager.risk_state_file = str(
+        tmp_path / "risk_state.json"
+    )
     return instance
 
 
@@ -93,3 +104,30 @@ monkeypatch):
 
     assert len(filtered) == 1
     assert filtered[0].signal_type == SignalType.BUY
+
+
+def test_failed_refresh_does_not_execute_against_cached_price(bot, monkeypatch):
+    import asyncio
+
+    position = bot.risk_manager.open_position(
+        "BTC/USD", "buy", 100, 95, 110
+    )
+    assert position is not None
+
+    bot.price_data["BTC/USD"] = pd.DataFrame({"close": [94.0]})
+
+    async def failed_fetch(symbol, limit=100):
+        return None
+
+    monkeypatch.setattr(bot, "fetch_market_data", failed_fetch)
+
+    signals = asyncio.run(bot.analyze_symbol("BTC/USD"))
+    assert signals == []
+
+    bot.execute_paper_signals(signals)
+
+    assert position.status == "open", (
+        "A failed refresh allowed an old cached price to close the position"
+    )
+    assert position.unrealized_pnl == pytest.approx(0)
+    assert bot.risk_manager.total_trades == 0

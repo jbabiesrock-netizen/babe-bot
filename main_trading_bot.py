@@ -609,6 +609,9 @@ class QuotexTradingBot:
         """Analyze a single symbol for trading signals"""
         signals = []
 
+        # Do not reuse a previous refresh's data for paper execution.
+        self.price_data[symbol] = pd.DataFrame()
+
         try:
             df = await self.fetch_market_data(symbol, limit=200)
             if df is None or len(df) < 50:
