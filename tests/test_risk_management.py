@@ -555,3 +555,42 @@ def test_missing_state_allows_fresh_paper_account(tmp_path):
     assert manager.closed_positions == []
     assert manager.daily_trades == 0
     assert manager.total_trades == 0
+
+
+@pytest.mark.parametrize("version", [None, 1, 3, "2", 2.0, True])
+def test_unsupported_state_version_blocks_initialization(tmp_path, version):
+    import json
+
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+
+    manager = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+    manager.save_risk_state()
+    assert state_file.exists()
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["version"] == 2
+
+    if version is None:
+        state.pop("version")
+    else:
+        state["version"] = version
+
+    contents = json.dumps(state)
+    state_file.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Cannot safely restore risk state.*unsupported state version",
+    ):
+        RiskManager(
+            initial_balance=10000,
+            risk_state_file=str(state_file),
+            trade_history_file=str(history_file),
+        )
+
+    assert state_file.read_text(encoding="utf-8") == contents

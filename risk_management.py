@@ -228,6 +228,16 @@ class RiskManager:
             logger.error(message)
             raise RuntimeError(message)
 
+        version = state.get("version")
+        if type(version) is not int or version != 2:
+            message = (
+                f"Cannot safely restore risk state from "
+                f"{self.risk_state_file}: unsupported state version "
+                f"{version!r}; expected integer 2"
+            )
+            logger.error(message)
+            raise RuntimeError(message)
+
         account_restored = self._restore_account_state(state)
 
         try:
