@@ -367,29 +367,46 @@ class QuotexTradingBot:
 
     def calculate_mean_reversion_signal(self, df: pd.DataFrame, symbol: str) -> Optional[TradingSignal]:
         """Calculate mean reversion signals"""
+
         if len(df) < 50:
             return None
 
         config = self.config["strategies"]["mean_reversion"]
+
         if not config["enabled"]:
             return None
 
-        # Calculate mean and standard deviation
-        mean_price = df['close'].rolling(window=20).mean().iloc[-1]
-        std_price = df['close'].rolling(window=20).std().iloc[-1]
+        # Use the configured lookback period.
+        lookback_period = int(config.get("lookback_period", 20))
+
+        if lookback_period < 2 or len(df) < lookback_period:
+            return None
+
+        # Calculate mean and standard deviation.
+        mean_price = df['close'].rolling(window=lookback_period).mean().iloc[-1]
+        std_price = df['close'].rolling(window=lookback_period).std().iloc[-1]
         current_price = df['close'].iloc[-1]
+
+        # Avoid invalid calculations when price variation is zero or unusable.
+        if (
+            not np.isfinite(mean_price)
+            or not np.isfinite(std_price)
+            or not np.isfinite(current_price)
+            or std_price <= 0
+        ):
+            return None
 
         # Z-score (how many standard deviations from mean)
         z_score = (current_price - mean_price) / std_price
 
-        # Buy when price is significantly below mean
+        # Buy when price is significantly below mean.
         if z_score < -config["threshold"]:
             return self.create_signal(
                 symbol, SignalType.BUY, TradingStrategy.MEAN_REVERSION,
                 current_price, f"Mean Reversion: Price {z_score:.2f} std below mean"
             )
 
-        # Sell when price is significantly above mean
+        # Sell when price is significantly above mean.
         elif z_score > config["threshold"]:
             return self.create_signal(
                 symbol, SignalType.SELL, TradingStrategy.MEAN_REVERSION,

@@ -831,3 +831,49 @@ def test_analyze_symbol_timestamps_signal_at_completed_candle_close(
     assert signal.timestamp == pd.Timestamp(
         "2026-01-01T12:02:00Z"
     ).to_pydatetime()
+
+def test_mean_reversion_returns_none_when_price_std_is_zero(bot):
+    import warnings
+
+    df = pd.DataFrame(
+        {
+            "close": [100.0] * 50,
+            "volume": [10.0] * 50,
+        }
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        signal = bot.calculate_mean_reversion_signal(df, "BTC/USD")
+
+    assert signal is None
+    assert caught == []
+
+def test_mean_reversion_returns_none_when_price_data_is_nan(bot):
+    df = pd.DataFrame(
+        {
+            "close": [100.0] * 49 + [float("nan")],
+            "volume": [10.0] * 50,
+        }
+    )
+
+    signal = bot.calculate_mean_reversion_signal(df, "BTC/USD")
+
+    assert signal is None
+
+def test_mean_reversion_uses_configured_lookback_period(bot):
+    config = bot.config["strategies"]["mean_reversion"]
+    config["lookback_period"] = 10
+    config["threshold"] = 3.5
+
+    prices = [100.0] * 49 + [90.0]
+    df = pd.DataFrame(
+        {
+            "close": prices,
+            "volume": [10.0] * 50,
+        }
+    )
+
+    signal = bot.calculate_mean_reversion_signal(df, "BTC/USD")
+
+    assert signal is None
