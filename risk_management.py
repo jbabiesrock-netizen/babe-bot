@@ -239,6 +239,13 @@ class RiskManager:
             raise RuntimeError(message)
 
         account_restored = self._restore_account_state(state)
+        if not account_restored:
+            message = (
+                f"Cannot safely restore risk state from "
+                f"{self.risk_state_file}: invalid account state"
+            )
+            logger.error(message)
+            raise RuntimeError(message)
 
         try:
             saved_date = datetime.fromisoformat(state["date"]).date()

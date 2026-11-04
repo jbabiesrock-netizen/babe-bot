@@ -594,3 +594,63 @@ def test_unsupported_state_version_blocks_initialization(tmp_path, version):
         )
 
     assert state_file.read_text(encoding="utf-8") == contents
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing_account",
+        "null_account",
+        "empty_account",
+        "missing_balance",
+        "negative_balance",
+        "invalid_positions",
+        "missing_performance",
+    ],
+)
+def test_invalid_account_state_blocks_initialization(tmp_path, damage):
+    import json
+
+    state_file = tmp_path / "risk_state.json"
+    history_file = tmp_path / "trade_history.csv"
+
+    manager = RiskManager(
+        initial_balance=10000,
+        risk_state_file=str(state_file),
+        trade_history_file=str(history_file),
+    )
+    manager.save_risk_state()
+    assert state_file.exists()
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+
+    if damage == "missing_account":
+        state.pop("account")
+    elif damage == "null_account":
+        state["account"] = None
+    elif damage == "empty_account":
+        state["account"] = {}
+    elif damage == "missing_balance":
+        state["account"].pop("current_balance")
+    elif damage == "negative_balance":
+        state["account"]["current_balance"] = -1
+    elif damage == "invalid_positions":
+        state["account"]["positions"] = None
+    elif damage == "missing_performance":
+        state["account"].pop("performance")
+
+    contents = json.dumps(state)
+    state_file.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Cannot safely restore risk state.*invalid account state",
+    ):
+        RiskManager(
+            initial_balance=10000,
+            risk_state_file=str(state_file),
+            trade_history_file=str(history_file),
+        )
+
+    assert state_file.read_text(encoding="utf-8") == contents
+    assert not history_file.exists()
