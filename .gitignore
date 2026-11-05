@@ -50,3 +50,17 @@ __pycache__/
 # Local trading data
 trade_history.csv
 risk_state.json
+
+# More local backups
+*-backup*
+*_backup*
+*.duplicate_cleanup_backup
+*.signal_timing_backup
+*.timeframe-backup-*
+*.js-backup-*
+*.palette-backup-*
+*.pre-zenitram-backup
+backups/
+
+# Allow the env template
+!.env.example

@@ -1,4 +1,16 @@
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def apply_env_overrides(config: dict) -> dict:
+    """Let .env values override config.json. Defaults to paper mode."""
+    config["api_key"] = os.getenv("QUOTEX_API_KEY", config.get("api_key"))
+    config["api_secret"] = os.getenv("QUOTEX_API_SECRET", config.get("api_secret"))
+    paper = os.getenv("PAPER_TRADING", "true").strip().lower()
+    config["paper_trading"] = paper not in ("0", "false", "no")
+    return config
 import time
 import json
 import logging
@@ -191,7 +203,7 @@ class QuotexTradingBot:
                 for key, value in default_config.items():
                     if key not in config:
                         config[key] = value
-                return config
+                return apply_env_overrides(config)
         else:
             with open(config_path, 'w') as f:
                 json.dump(default_config, f, indent=4)
@@ -213,7 +225,7 @@ class QuotexTradingBot:
             )
         except Exception as e:
             logger.error(f"Failed to initialize exchange: {e}")
-            return None
+            return apply_env_overrides(default_config)
 
     async def fetch_market_data(self, symbol: str, limit: int = 100) -> Optional[pd.DataFrame]:
         """Fetch recent market data for a symbol"""

@@ -7,7 +7,7 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
-from flask import Flask, render_template, jsonify
+from flask import Flask, render_template, jsonify, request
 import json
 from datetime import datetime, timedelta
 import threading
@@ -73,24 +73,60 @@ class TradingDashboard:
 
         @app.route('/api/chart/<path:symbol>')
         def get_chart_data(symbol):
-            """Get chart data for a symbol"""
+            """Get independent chart candles without changing signal data."""
+            allowed_timeframes = {'1m', '5m', '15m'}
+            allowed_symbols = {'BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD'}
+
+            timeframe = request.args.get('timeframe', '1m')
+
+            if timeframe not in allowed_timeframes:
+                return jsonify({'error': 'Unsupported chart timeframe'}), 400
+
+            if symbol not in allowed_symbols:
+                return jsonify({'error': 'Unsupported market'}), 400
+
             try:
-                df = self.bot.price_data.get(symbol)
-                if isinstance(df, pd.DataFrame) and not df.empty:
-                    chart_data = []
-                    for index, row in df.tail(100).iterrows():  # Last 100 candles
-                        chart_data.append({
-                            'time': index.strftime('%Y-%m-%d %H:%M:%S'),
-                            'open': row['open'],
-                            'high': row['high'],
-                            'low': row['low'],
-                            'close': row['close'],
-                            'volume': row['volume']
-                        })
-                    return jsonify(chart_data)
+                exchange = getattr(self.bot, 'exchange', None)
+                if exchange is None:
+                    return jsonify([]), 503
+
+                candles = exchange.fetch_ohlcv(
+                    symbol,
+                    timeframe=timeframe,
+                    limit=100
+                )
+
+                if not candles:
+                    return jsonify([])
+
+                df = pd.DataFrame(
+                    candles,
+                    columns=[
+                        'timestamp', 'open', 'high',
+                        'low', 'close', 'volume'
+                    ]
+                )
+
+                df['time'] = pd.to_datetime(
+                    df['timestamp'], unit='ms', utc=True
+                ).dt.strftime('%Y-%m-%d %H:%M:%S')
+
+                chart_data = []
+                for _, row in df.iterrows():
+                    chart_data.append({
+                        'time': row['time'],
+                        'open': float(row['open']),
+                        'high': float(row['high']),
+                        'low': float(row['low']),
+                        'close': float(row['close']),
+                        'volume': float(row['volume'])
+                    })
+
+                return jsonify(chart_data)
+
             except Exception as e:
-                print(f"Error getting chart data for {symbol}: {e}")
-            return jsonify([])
+                print(f"Error getting {timeframe} chart data for {symbol}: {e}")
+                return jsonify([])
 
     def create_price_chart(self, symbol: str, df: pd.DataFrame) -> str:
         """Create interactive price chart with Plotly"""
