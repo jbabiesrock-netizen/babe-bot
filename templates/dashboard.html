@@ -130,7 +130,7 @@
 
         .clock {
             color: var(--muted);
-            font-size: 12px;
+            font-size: 15px;
         }
 
         .navigation {
@@ -332,11 +332,11 @@
 
         .signal-symbol {
             font-weight: 700;
-            font-size: 14px;
+            font-size: 18px;
         }
 
         .signal-type {
-            font-size: 11px;
+            font-size: 15px;
             font-weight: 750;
             letter-spacing: 1px;
         }
@@ -344,7 +344,7 @@
         .signal-details,
         .pattern-details {
             color: var(--muted);
-            font-size: 11px;
+            font-size: 15px;
             line-height: 1.8;
             margin-top: 9px;
             overflow-wrap: anywhere;
@@ -356,7 +356,7 @@
 
         .pattern-name {
             color: var(--gold-light);
-            font-size: 13px;
+            font-size: 16px;
             font-weight: 700;
         }
 
@@ -691,7 +691,7 @@
             <div id="tradesList"><div class="empty-state">Loading trades...</div></div>
         </div>
         <style>
-            .trades-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+            .trades-table { width: 100%; border-collapse: collapse; font-size: 15px; }
             .trades-table th, .trades-table td { padding: 8px 10px; text-align: left; white-space: 
 nowrap; }
             .trades-table thead th { opacity: 0.7; font-weight: 600; }
@@ -886,7 +886,7 @@ nowrap; }
                                     Confidence: ${numberValue(Number(signal.confidence) * 100, 0)}%
                                     <br>
                                     Entry: ${signal.entry_price == null ? '—' : '$' + escapeHtml(signal.entry_price)}
-                                    &nbsp;·&nbsp; Opened: ${formatTime(signal.timestamp)}
+                                    &nbsp;·&nbsp; Opened: ${formatTime(signal.timestamp)} (${formatDuration(Date.now() - new Date(signal.timestamp).getTime())} ago)
                                     <br>
                                     ${escapeHtml(signal.reasoning)}
                                 </div>

@@ -24,6 +24,7 @@ def iso_utc(value):
     return value.astimezone(timezone.utc).isoformat()
 
 app = Flask(__name__)
+app.config['TEMPLATES_AUTO_RELOAD'] = True
 
 class TradingDashboard:
     """Web dashboard for monitoring trading bot performance"""
