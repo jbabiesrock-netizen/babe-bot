@@ -877,3 +877,362 @@ def test_mean_reversion_uses_configured_lookback_period(bot):
     signal = bot.calculate_mean_reversion_signal(df, "BTC/USD")
 
     assert signal is None
+
+
+
+def test_scalping_generates_buy_signal_with_upward_momentum(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [100.6]
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [30.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is not None
+    assert signal.signal_type == SignalType.BUY
+    assert signal.strategy == TradingStrategy.SCALPING
+
+
+def test_scalping_respects_configured_volume_multiplier(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 3.0
+
+    prices = [100.0] * 9 + [100.6]
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [40.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+def test_scalping_generates_sell_signal_with_downward_momentum(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [99.4]
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [30.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is not None
+    assert signal.signal_type == SignalType.SELL
+    assert signal.strategy == TradingStrategy.SCALPING
+
+
+def test_scalping_rejects_momentum_below_min_profit(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [100.3]
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [30.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_momentum_without_volume_confirmation(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [100.6]
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 10,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_insufficient_candles(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+
+    prices = [100.0] * 9
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [30.0] * 9,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_zero_reference_price(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+
+    prices = [100.0] * 10
+    prices[-3] = 0.0
+    prices[-1] = 100.6
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [30.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_negative_reference_price(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+
+    prices = [100.0] * 10
+    prices[-3] = -10.0
+    prices[-1] = 100.6
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [30.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_nan_reference_price(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+
+    prices = [100.0] * 10
+    prices[-3] = float("nan")
+    prices[-1] = 100.6
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [30.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_infinite_latest_price(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+
+    prices = [100.0] * 10
+    prices[-1] = float("inf")
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": [10.0] * 9 + [30.0],
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_nan_latest_volume(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [100.6]
+    volumes = [10.0] * 9 + [float("nan")]
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": volumes,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_infinite_latest_volume(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [100.6]
+    volumes = [10.0] * 9 + [float("inf")]
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": volumes,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_negative_latest_volume(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [100.6]
+    volumes = [10.0] * 9 + [-30.0]
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": volumes,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_negative_recent_volume(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 2.0
+
+    prices = [100.0] * 9 + [100.6]
+    volumes = [10.0] * 7 + [-10.0, 10.0, 10.0]
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": volumes,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_zero_volume_multiplier(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = 0.0
+
+    prices = [100.0] * 9 + [100.6]
+    volumes = [10.0] * 9 + [30.0]
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": volumes,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_nan_volume_multiplier(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = float("nan")
+
+    prices = [100.0] * 9 + [100.6]
+    volumes = [10.0] * 9 + [30.0]
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": volumes,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None
+
+
+def test_scalping_rejects_infinite_volume_multiplier(bot):
+    config = bot.config["strategies"]["scalping"]
+    config["enabled"] = True
+    config["min_profit"] = 0.5
+    config["volume_multiplier"] = float("inf")
+
+    prices = [100.0] * 9 + [100.6]
+    volumes = [10.0] * 9 + [30.0]
+
+    df = pd.DataFrame({
+        "open": prices,
+        "high": [price + 0.5 for price in prices],
+        "low": [price - 0.5 for price in prices],
+        "close": prices,
+        "volume": volumes,
+    })
+
+    signal = bot.calculate_scalping_signal(df, "BTC/USD")
+
+    assert signal is None

@@ -424,9 +424,34 @@ class QuotexTradingBot:
         if not config["enabled"]:
             return None
 
+        # Validate prices before calculating momentum.
+        reference_price = float(df["close"].iloc[-3])
+        latest_price = float(df["close"].iloc[-1])
+
+        if not np.isfinite(reference_price) or not np.isfinite(latest_price):
+            return None
+
+        if reference_price <= 0 or latest_price <= 0:
+            return None
+
         # Quick momentum check
-        price_change = (df['close'].iloc[-1] - df['close'].iloc[-3]) / df['close'].iloc[-3] * 100
-        volume_spike = df['volume'].iloc[-1] > df['volume'].iloc[-5:].mean() * 2
+        price_change = (latest_price - reference_price) / reference_price * 100
+
+        # Validate recent volume data before checking for a spike.
+        recent_volume = df["volume"].iloc[-5:].astype(float)
+
+        if not np.isfinite(recent_volume.to_numpy()).all():
+            return None
+
+        if (recent_volume < 0).any():
+            return None
+
+        volume_multiplier = float(config.get("volume_multiplier", 2.0))
+
+        if not np.isfinite(volume_multiplier) or volume_multiplier <= 0:
+            return None
+
+        volume_spike = recent_volume.iloc[-1] > recent_volume.mean() * volume_multiplier
 
         if abs(price_change) > config["min_profit"] and volume_spike:
             if price_change > 0:
