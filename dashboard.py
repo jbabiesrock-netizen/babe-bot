@@ -7,30 +7,42 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
-from flask import Flask, render_template, jsonify
+from flask import Flask, render_template, jsonify, request
 import json
-from datetime import datetime, timedelta
+import logging
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 from typing import Dict, List
 
+
+def iso_utc(value):
+    """ISO-8601 UTC string; naive datetimes are assumed to be UTC."""
+    if value is None:
+        return None
+    if getattr(value, 'tzinfo', None) is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
 app = Flask(__name__)
+logging.getLogger('werkzeug').setLevel(logging.WARNING)
+app.config['TEMPLATES_AUTO_RELOAD'] = True
 
 class TradingDashboard:
     """Web dashboard for monitoring trading bot performance"""
-    
+
     def __init__(self, bot_instance):
         self.bot = bot_instance
         self.app = app
         self.setup_routes()
-        
+
     def setup_routes(self):
         """Setup Flask routes"""
-        
+
         @app.route('/')
         def index():
             return render_template('dashboard.html')
-        
+
         @app.route('/api/signals')
         def get_signals():
             """Get latest trading signals"""
@@ -44,11 +56,65 @@ class TradingDashboard:
                     'entry_price': signal.entry_price,
                     'stop_loss': signal.stop_loss,
                     'take_profit': signal.take_profit,
-                    'timestamp': signal.timestamp.strftime('%H:%M:%S'),
+                    'timestamp': iso_utc(signal.timestamp),
                     'reasoning': signal.reasoning
                 })
             return jsonify(signals_data)
-        
+
+        @app.route('/api/trades')
+        def get_trades():
+            """Open positions first, then recent closed trades from the CSV."""
+            import csv
+            import os
+
+            def local_to_utc_iso(dt):
+                # risk_management stamps naive LOCAL time; astimezone() assumes local.
+                if dt is None:
+                    return None
+                return dt.astimezone(timezone.utc).isoformat()
+
+            rows = []
+            for p in self.bot.risk_manager.positions:
+                if p.status == 'open':
+                    rows.append({
+                        'symbol': p.symbol,
+                        'side': str(p.side).upper(),
+                        'entry_price': p.entry_price,
+                        'opened': local_to_utc_iso(p.entry_time),
+                        'closed': None,
+                        'pnl': p.unrealized_pnl,
+                        'result': 'Open',
+                    })
+
+            path = getattr(self.bot.risk_manager, 'trade_history_file', None) or os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'trade_history.csv')
+            closed = []
+            try:
+                with open(path, newline='') as f:
+                    for r in csv.DictReader(f):
+                        try:
+                            closed.append({
+                                'symbol': r['Trading Pair'],
+                                'side': r['Direction'].upper(),
+                                'entry_price': float(r['Entry Price']),
+                                'opened': local_to_utc_iso(datetime.fromisoformat(r['Date Opened'])),
+                                'closed': local_to_utc_iso(datetime.fromisoformat(r['Date Closed'])),
+                                'pnl': float(r['Profit / Loss']),
+                                'result': r['Why It Closed'],
+                            })
+                        except (KeyError, ValueError):
+                            continue
+            except FileNotFoundError:
+                pass
+            closed.reverse()
+            return jsonify(rows + closed[:25])
+
+        @app.route('/api/patterns')
+        def get_patterns():
+            """Get recent candlestick pattern observations."""
+            patterns = getattr(self.bot, 'pattern_observations', [])
+            return jsonify(list(reversed(patterns[-5:])))
+
         @app.route('/api/performance')
         def get_performance():
             """Get performance metrics"""
@@ -64,33 +130,69 @@ class TradingDashboard:
                     'total_trades': self.bot.risk_manager.total_trades
                 })
             return jsonify({})
-        
-        @app.route('/api/chart/<symbol>')
+
+        @app.route('/api/chart/<path:symbol>')
         def get_chart_data(symbol):
-            """Get chart data for a symbol"""
+            """Get independent chart candles without changing signal data."""
+            allowed_timeframes = {'1m', '5m', '15m'}
+            allowed_symbols = {'BTC/USD', 'ETH/USD', 'SOL/USD', 'XRP/USD'}
+
+            timeframe = request.args.get('timeframe', '1m')
+
+            if timeframe not in allowed_timeframes:
+                return jsonify({'error': 'Unsupported chart timeframe'}), 400
+
+            if symbol not in allowed_symbols:
+                return jsonify({'error': 'Unsupported market'}), 400
+
             try:
-                df = self.bot.price_data.get(symbol)
-                if df is not None and len(df) > 0:
-                    chart_data = []
-                    for index, row in df.tail(100).iterrows():  # Last 100 candles
-                        chart_data.append({
-                            'time': index.strftime('%Y-%m-%d %H:%M:%S'),
-                            'open': row['open'],
-                            'high': row['high'],
-                            'low': row['low'],
-                            'close': row['close'],
-                            'volume': row['volume']
-                        })
-                    return jsonify(chart_data)
+                exchange = getattr(self.bot, 'exchange', None)
+                if exchange is None:
+                    return jsonify([]), 503
+
+                candles = exchange.fetch_ohlcv(
+                    symbol,
+                    timeframe=timeframe,
+                    limit=100
+                )
+
+                if not candles:
+                    return jsonify([])
+
+                df = pd.DataFrame(
+                    candles,
+                    columns=[
+                        'timestamp', 'open', 'high',
+                        'low', 'close', 'volume'
+                    ]
+                )
+
+                df['time'] = pd.to_datetime(
+                    df['timestamp'], unit='ms', utc=True
+                ).dt.strftime('%Y-%m-%d %H:%M:%S')
+
+                chart_data = []
+                for _, row in df.iterrows():
+                    chart_data.append({
+                        'time': row['time'],
+                        'open': float(row['open']),
+                        'high': float(row['high']),
+                        'low': float(row['low']),
+                        'close': float(row['close']),
+                        'volume': float(row['volume'])
+                    })
+
+                return jsonify(chart_data)
+
             except Exception as e:
-                print(f"Error getting chart data for {symbol}: {e}")
-            return jsonify([])
-    
+                print(f"Error getting {timeframe} chart data for {symbol}: {e}")
+                return jsonify([])
+
     def create_price_chart(self, symbol: str, df: pd.DataFrame) -> str:
         """Create interactive price chart with Plotly"""
         if df is None or len(df) == 0:
             return "No data available"
-        
+
         # Create candlestick chart
         fig = go.Figure(data=go.Candlestick(
             x=df.index,
@@ -100,7 +202,7 @@ class TradingDashboard:
             close=df['close'],
             name=symbol
         ))
-        
+
         # Add volume bars
         fig.add_trace(go.Bar(
             x=df.index,
@@ -109,19 +211,19 @@ class TradingDashboard:
             yaxis='y2',
             opacity=0.3
         ))
-        
+
         # Add moving averages
         if len(df) >= 50:
             df['EMA9'] = df['close'].ewm(span=9).mean()
             df['EMA21'] = df['close'].ewm(span=21).mean()
             df['EMA50'] = df['close'].ewm(span=50).mean()
             df['EMA200'] = df['close'].ewm(span=200).mean()
-            
+
             fig.add_trace(go.Scatter(x=df.index, y=df['EMA9'], name='EMA 9', line=dict(color='orange', width=1)))
             fig.add_trace(go.Scatter(x=df.index, y=df['EMA21'], name='EMA 21', line=dict(color='blue', width=1)))
             fig.add_trace(go.Scatter(x=df.index, y=df['EMA50'], name='EMA 50', line=dict(color='green', width=1)))
             fig.add_trace(go.Scatter(x=df.index, y=df['EMA200'], name='EMA 200', line=dict(color='red', width=1)))
-        
+
         # Update layout
         fig.update_layout(
             title=f'{symbol} Price Chart',
@@ -133,305 +235,37 @@ class TradingDashboard:
             height=600,
             template='plotly_dark'
         )
-        
+
         return fig.to_html(include_plotlyjs='cdn')
-    
+
     def run_dashboard(self, host='0.0.0.0', port=8050):
         """Run the dashboard in a separate thread"""
         def run_app():
             self.app.run(host=host, port=port, debug=False, use_reloader=False)
-        
+
         dashboard_thread = threading.Thread(target=run_app, daemon=True)
         dashboard_thread.start()
         print(f"Dashboard running at http://{host}:{port}")
-        
+
         return dashboard_thread
 
 # Create HTML template for dashboard
-DASHBOARD_HTML = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Trading Bot Dashboard</title>
-    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
-    <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            margin: 0;
-            padding: 20px;
-            background-color: #1a1a1a;
-            color: white;
-        }
-        .header {
-            text-align: center;
-            margin-bottom: 30px;
-        }
-        .metrics {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 20px;
-            margin-bottom: 30px;
-        }
-        .metric-card {
-            background: #2a2a2a;
-            padding: 20px;
-            border-radius: 8px;
-            text-align: center;
-            border: 1px solid #3a3a3a;
-        }
-        .metric-value {
-            font-size: 24px;
-            font-weight: bold;
-            margin: 10px 0;
-        }
-        .metric-label {
-            color: #888;
-            font-size: 14px;
-        }
-        .positive {
-            color: #00ff00;
-        }
-        .negative {
-            color: #ff0000;
-        }
-        .signals-container {
-            background: #2a2a2a;
-            padding: 20px;
-            border-radius: 8px;
-            margin-bottom: 20px;
-        }
-        .signal-item {
-            background: #3a3a3a;
-            padding: 15px;
-            margin: 10px 0;
-            border-radius: 5px;
-            border-left: 4px solid #00ff00;
-        }
-        .signal-sell {
-            border-left-color: #ff0000;
-        }
-        .chart-container {
-            background: #2a2a2a;
-            padding: 20px;
-            border-radius: 8px;
-            margin-bottom: 20px;
-        }
-        .symbol-tabs {
-            display: flex;
-            margin-bottom: 20px;
-        }
-        .tab {
-            background: #3a3a3a;
-            padding: 10px 20px;
-            margin-right: 5px;
-            border-radius: 5px;
-            cursor: pointer;
-        }
-        .tab.active {
-            background: #00ff00;
-            color: black;
-        }
-        #priceChart {
-            height: 500px;
-        }
-    </style>
-</head>
-<body>
-    <div class="header">
-        <h1>🤖 Trading Bot Dashboard</h1>
-        <p>Real-time monitoring and performance metrics</p>
-    </div>
-
-    <div class="metrics">
-        <div class="metric-card">
-            <div class="metric-label">Total Balance</div>
-            <div class="metric-value" id="totalBalance">$10,000.00</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-label">Daily P&L</div>
-            <div class="metric-value" id="dailyPnl">$0.00</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-label">Win Rate</div>
-            <div class="metric-value" id="winRate">0%</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-label">Open Positions</div>
-            <div class="metric-value" id="openPositions">0</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-label">Total Trades</div>
-            <div class="metric-value" id="totalTrades">0</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-label">Max Drawdown</div>
-            <div class="metric-value" id="maxDrawdown">0%</div>
-        </div>
-    </div>
-
-    <div class="signals-container">
-        <h2>📊 Latest Signals</h2>
-        <div id="signalsList">
-            <p>Loading signals...</p>
-        </div>
-    </div>
-
-    <div class="chart-container">
-        <h2>📈 Price Charts</h2>
-        <div class="symbol-tabs">
-            <div class="tab active" data-symbol="BTC/USDT">BTC/USDT</div>
-            <div class="tab" data-symbol="ETH/USDT">ETH/USDT</div>
-            <div class="tab" data-symbol="SOL/USDT">SOL/USDT</div>
-            <div class="tab" data-symbol="XRP/USDT">XRP/USDT</div>
-            <div class="tab" data-symbol="BNB/USDT">BNB/USDT</div>
-        </div>
-        <div id="priceChart"></div>
-    </div>
-
-    <script>
-        let currentSymbol = 'BTC/USDT';
-        
-        function updateMetrics() {
-            $.get('/api/performance', function(data) {
-                $('#totalBalance').text('$' + data.total_balance.toFixed(2));
-                
-                const pnl = data.daily_pnl || 0;
-                $('#dailyPnl').text('$' + pnl.toFixed(2));
-                $('#dailyPnl').toggleClass('positive', pnl >= 0);
-                $('#dailyPnl').toggleClass('negative', pnl < 0);
-                
-                $('#winRate').text((data.win_rate * 100).toFixed(1) + '%');
-                $('#openPositions').text(data.open_positions);
-                $('#totalTrades').text(data.total_trades);
-                $('#maxDrawdown').text((data.max_drawdown * 100).toFixed(1) + '%');
-            });
-        }
-        
-        function updateSignals() {
-            $.get('/api/signals', function(data) {
-                let html = '';
-                if (data.length === 0) {
-                    html = '<p>No signals available</p>';
-                } else {
-                    data.forEach(signal => {
-                        const signalClass = signal.type === 'SELL' ? 'signal-sell' : '';
-                        html += `
-                            <div class="signal-item ${signalClass}">
-                                <strong>${signal.symbol}</strong> - 
-                                <span style="color: ${signal.type === 'BUY' ? '#00ff00' : '#ff0000'}">
-                                    ${signal.type}
-                                </span><br>
-                                <small>
-                                    Strategy: ${signal.strategy} | 
-                                    Confidence: ${(signal.confidence * 100).toFixed(0)}% | 
-                                    Entry: $${signal.entry_price} | 
-                                    Time: ${signal.timestamp}<br>
-                                    ${signal.reasoning}
-                                </small>
-                            </div>
-                        `;
-                    });
-                }
-                $('#signalsList').html(html);
-            });
-        }
-        
-        function updateChart(symbol) {
-            $.get(`/api/chart/${symbol}`, function(data) {
-                if (data.length === 0) {
-                    document.getElementById('priceChart').innerHTML = '<p>No chart data available</p>';
-                    return;
-                }
-                
-                const trace = {
-                    x: data.map(d => d.time),
-                    close: data.map(d => d.close),
-                    high: data.map(d => d.high),
-                    low: data.map(d => d.low),
-                    open: data.map(d => d.open),
-                    type: 'candlestick',
-                    name: symbol
-                };
-                
-                const volumeTrace = {
-                    x: data.map(d => d.time),
-                    y: data.map(d => d.volume),
-                    type: 'bar',
-                    name: 'Volume',
-                    yaxis: 'y2',
-                    opacity: 0.3
-                };
-                
-                const layout = {
-                    title: symbol + ' Price Chart',
-                    yaxis: {title: 'Price'},
-                    yaxis2: {
-                        title: 'Volume',
-                        overlaying: 'y',
-                        side: 'right'
-                    },
-                    xaxis: {title: 'Time'},
-                    template: 'plotly_dark',
-                    height: 500
-                };
-                
-                Plotly.newPlot('priceChart', [trace, volumeTrace], layout);
-            });
-        }
-        
-        // Tab switching
-        $('.tab').click(function() {
-            $('.tab').removeClass('active');
-            $(this).addClass('active');
-            currentSymbol = $(this).data('symbol');
-            updateChart(currentSymbol);
-        });
-        
-        // Auto-update
-        setInterval(function() {
-            updateMetrics();
-            updateSignals();
-            updateChart(currentSymbol);
-        }, 5000);  // Update every 5 seconds
-        
-        // Initial load
-        updateMetrics();
-        updateSignals();
-        updateChart(currentSymbol);
-    </script>
-</body>
-</html>
-"""
-
-# Save HTML template
-template_dir = 'templates'
-import os
-if not os.path.exists(template_dir):
-    os.makedirs(template_dir)
-
-with open(os.path.join(template_dir, 'dashboard.html'), 'w') as f:
-    f.write(DASHBOARD_HTML)
-
 if __name__ == "__main__":
-    # Example usage
     from main_trading_bot import QuotexTradingBot
-    
-    # Initialize bot
+    import asyncio
+
     bot = QuotexTradingBot()
-    
-    # Create and run dashboard
-    dashboard = TradingDashboard(bot)
-    dashboard.run_dashboard()
-    
-    print("Dashboard is running at http://localhost:8050")
-    print("Keep this terminal open to maintain the dashboard")
-    
-    # Keep the script running
+
+    async def run_bot_and_dashboard():
+        dashboard = TradingDashboard(bot)
+        dashboard.run_dashboard(host="127.0.0.1", port=8050)
+
+        try:
+            await bot.start_trading()
+        finally:
+            bot.stop_trading()
+
     try:
-        while True:
-            time.sleep(1)
+        asyncio.run(run_bot_and_dashboard())
     except KeyboardInterrupt:
-        print("Dashboard stopped")
+        print("Dashboard and bot stopped")
