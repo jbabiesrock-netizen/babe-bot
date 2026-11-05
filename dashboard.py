@@ -9,10 +9,19 @@ import plotly.graph_objects as go
 import plotly.express as px
 from flask import Flask, render_template, jsonify, request
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 from typing import Dict, List
+
+
+def iso_utc(value):
+    """ISO-8601 UTC string; naive datetimes are assumed to be UTC."""
+    if value is None:
+        return None
+    if getattr(value, 'tzinfo', None) is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
 
 app = Flask(__name__)
 
@@ -44,10 +53,58 @@ class TradingDashboard:
                     'entry_price': signal.entry_price,
                     'stop_loss': signal.stop_loss,
                     'take_profit': signal.take_profit,
-                    'timestamp': signal.timestamp.strftime('%H:%M:%S'),
+                    'timestamp': iso_utc(signal.timestamp),
                     'reasoning': signal.reasoning
                 })
             return jsonify(signals_data)
+
+        @app.route('/api/trades')
+        def get_trades():
+            """Open positions first, then recent closed trades from the CSV."""
+            import csv
+            import os
+
+            def local_to_utc_iso(dt):
+                # risk_management stamps naive LOCAL time; astimezone() assumes local.
+                if dt is None:
+                    return None
+                return dt.astimezone(timezone.utc).isoformat()
+
+            rows = []
+            for p in self.bot.risk_manager.positions:
+                if p.status == 'open':
+                    rows.append({
+                        'symbol': p.symbol,
+                        'side': str(p.side).upper(),
+                        'entry_price': p.entry_price,
+                        'opened': local_to_utc_iso(p.entry_time),
+                        'closed': None,
+                        'pnl': p.unrealized_pnl,
+                        'result': 'Open',
+                    })
+
+            path = getattr(self.bot.risk_manager, 'trade_history_file', None) or os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'trade_history.csv')
+            closed = []
+            try:
+                with open(path, newline='') as f:
+                    for r in csv.DictReader(f):
+                        try:
+                            closed.append({
+                                'symbol': r['Trading Pair'],
+                                'side': r['Direction'].upper(),
+                                'entry_price': float(r['Entry Price']),
+                                'opened': local_to_utc_iso(datetime.fromisoformat(r['Date Opened'])),
+                                'closed': local_to_utc_iso(datetime.fromisoformat(r['Date Closed'])),
+                                'pnl': float(r['Profit / Loss']),
+                                'result': r['Why It Closed'],
+                            })
+                        except (KeyError, ValueError):
+                            continue
+            except FileNotFoundError:
+                pass
+            closed.reverse()
+            return jsonify(rows + closed[:25])
 
         @app.route('/api/patterns')
         def get_patterns():

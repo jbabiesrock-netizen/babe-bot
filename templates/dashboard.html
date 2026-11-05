@@ -675,6 +675,30 @@
         </div>
     </section>
 
+<section class="section" id="trades">
+        <div class="section-heading">
+            <div>
+                <div class="eyebrow">Trade log</div>
+                <h2>Trades</h2>
+                <p>Open and closed paper trades, in your local time.</p>
+            </div>
+        </div>
+        <div class="panel">
+            <div class="panel-title">
+                <h3>Open &amp; Recent Trades</h3>
+                <span class="panel-tag">TRADE LOG</span>
+            </div>
+            <div id="tradesList"><div class="empty-state">Loading trades...</div></div>
+        </div>
+        <style>
+            .trades-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+            .trades-table th, .trades-table td { padding: 8px 10px; text-align: left; white-space: 
+nowrap; }
+            .trades-table thead th { opacity: 0.7; font-weight: 600; }
+            .trades-table tbody tr { border-top: 1px solid rgba(128,128,128,0.2); }
+        </style>
+    </section>
+
 <section class="section" id="learn">
         <div class="section-heading">
             <div>
@@ -823,6 +847,14 @@
             });
     }
 
+    function formatTime(iso) {
+        if (!iso) return '—';
+        const d = new Date(iso);
+        if (isNaN(d)) return escapeHtml(iso);
+        return d.toLocaleString([], {month: 'short', day: 'numeric',
+            hour: 'numeric', minute: '2-digit', second: '2-digit'});
+    }
+
     function updateSignals() {
         $.get('/api/signals')
             .done(function(data) {
@@ -854,7 +886,7 @@
                                     Confidence: ${numberValue(Number(signal.confidence) * 100, 0)}%
                                     <br>
                                     Entry: ${signal.entry_price == null ? '—' : '$' + escapeHtml(signal.entry_price)}
-                                    &nbsp;·&nbsp; Time: ${escapeHtml(signal.timestamp)}
+                                    &nbsp;·&nbsp; Opened: ${formatTime(signal.timestamp)}
                                     <br>
                                     ${escapeHtml(signal.reasoning)}
                                 </div>
@@ -871,6 +903,50 @@
                 );
             });
     }
+
+    function formatDuration(ms) {
+        const s = Math.max(0, Math.floor(ms / 1000));
+        const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+        return h > 0 ? h + 'h ' + m + 'm' : m + 'm';
+    }
+
+    function updateTrades() {
+        $.get('/api/trades')
+            .done(function(data) {
+                let html = '';
+                if (!Array.isArray(data) || data.length === 0) {
+                    html = '<div class="empty-state">No trades yet.</div>';
+                } else {
+                    html = '<div style="overflow-x:auto"><table class="trades-table"><thead><tr>' +
+                        '<th>Pair</th><th>Side</th><th>Entry</th><th>Opened</th><th>Closed</th>' +
+                        '<th>P&amp;L</th><th>Status</th></tr></thead><tbody>';
+                    data.forEach(function(t) {
+                        const pnl = Number(t.pnl) || 0;
+                        const pnlColor = pnl > 0 ? 'var(--green)' : pnl < 0 ? 'var(--red)' : 'inherit';
+                        const sideColor = t.side === 'BUY' ? 'var(--green)' : 'var(--red)';
+                        const closedCell = t.closed
+                            ? formatTime(t.closed)
+                            : 'Open · ' + formatDuration(Date.now() - new Date(t.opened).getTime());
+                        html += `<tr>
+                            <td>${escapeHtml(t.symbol)}</td>
+                            <td style="color:${sideColor}">${escapeHtml(t.side)}</td>
+                            <td>$${Number(t.entry_price).toFixed(2)}</td>
+                            <td>${formatTime(t.opened)}</td>
+                            <td>${closedCell}</td>
+                            <td style="color:${pnlColor}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}</td>
+                            <td>${escapeHtml(t.result)}</td>
+                        </tr>`;
+                    });
+                    html += '</tbody></table></div>';
+                }
+                $('#tradesList').html(html);
+            })
+            .fail(function() {
+                $('#tradesList').html('<div class="empty-state">Trade information is temporarily unavailable.</div>');
+            });
+    }
+
+    $(function() { updateTrades(); setInterval(updateTrades, 5000); });
 
     function updatePatterns() {
         $.get('/api/patterns')
