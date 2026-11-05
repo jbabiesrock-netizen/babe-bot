@@ -47,6 +47,7 @@ class SignalType(Enum):
 class TradingStrategy(Enum):
     MA_CROSSOVER = "MA_CROSSOVER"
     RSI_OVERSOLD = "RSI_OVERSOLD"
+    RSI_OVERBOUGHT = "RSI_OVERBOUGHT"
     BOLLINGER_BREAKOUT = "BOLLINGER_BREAKOUT"
     MEAN_REVERSION = "MEAN_REVERSION"
     SCALPING = "SCALPING"
@@ -331,7 +332,7 @@ class QuotexTradingBot:
         # Overbought (Sell signal)
         elif current_rsi > rsi_config["overbought"] and volume_confirmation:
             return self.create_signal(
-                symbol, SignalType.SELL, TradingStrategy.RSI_OVERSOLD,
+                symbol, SignalType.SELL, TradingStrategy.RSI_OVERBOUGHT,
                 df['close'].iloc[-1], f"RSI Overbought: {current_rsi:.2f} with volume confirmation"
             )
 

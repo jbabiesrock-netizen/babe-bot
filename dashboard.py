@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import plotly.express as px
 from flask import Flask, render_template, jsonify, request
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 import threading
 import time
@@ -24,6 +25,7 @@ def iso_utc(value):
     return value.astimezone(timezone.utc).isoformat()
 
 app = Flask(__name__)
+logging.getLogger('werkzeug').setLevel(logging.WARNING)
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 
 class TradingDashboard:
