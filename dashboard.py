@@ -253,10 +253,10 @@ class TradingDashboard:
 
 # Create HTML template for dashboard
 if __name__ == "__main__":
-    from main_trading_bot import QuotexTradingBot
+    from main_trading_bot import ZenitramBot
     import asyncio
 
-    bot = QuotexTradingBot()
+    bot = ZenitramBot()
 
     async def run_bot_and_dashboard():
         dashboard = TradingDashboard(bot)

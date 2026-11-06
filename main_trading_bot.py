@@ -6,8 +6,6 @@ load_dotenv()
 
 def apply_env_overrides(config: dict) -> dict:
     """Let .env values override config.json. Defaults to paper mode."""
-    config["api_key"] = os.getenv("QUOTEX_API_KEY", config.get("api_key"))
-    config["api_secret"] = os.getenv("QUOTEX_API_SECRET", config.get("api_secret"))
     paper = os.getenv("PAPER_TRADING", "true").strip().lower()
     config["paper_trading"] = paper not in ("0", "false", "no")
     return config
@@ -18,11 +16,9 @@ import pandas as pd
 import numpy as np
 import talib
 import ccxt
-import requests
 from datetime import datetime, timedelta
 from typing import Dict, List, Tuple, Optional
 import asyncio
-import websockets
 from dataclasses import dataclass
 from enum import Enum
 from risk_management import RiskManager
@@ -134,8 +130,8 @@ class TechnicalIndicators:
         return TechnicalIndicators._series(values, close.index)
 
 
-class QuotexTradingBot:
-    """Main trading bot class for Quotex stablecoin pairs"""
+class ZenitramBot:
+    """Paper-trading bot: market data in, signals out, simulated trades."""
 
     def __init__(self, config_path: str = "config.json"):
         self.config = self.load_config(config_path)
@@ -144,7 +140,7 @@ class QuotexTradingBot:
         self.risk_per_trade = self.config["risk_per_trade"]
         self.running = False
 
-        # Initialize exchange (Note: You'll need to implement Quotex API)
+        # Public market data only (paper trading)
         self.exchange = self.initialize_exchange()
 
         # Data storage
@@ -158,7 +154,13 @@ class QuotexTradingBot:
         self.max_position_size = self.config.get("max_position_size", 0.1)  # 10% max per trade
         self.daily_loss_limit = self.config.get("daily_loss_limit", 0.05)  # 5% daily loss limit
 
+        # Simulated trading costs (fractions of trade value).
+        self.fee_rate = float(self.config.get("paper_fee_rate", 0.001))
+        self.slippage_rate = float(self.config.get("paper_slippage_rate", 0.0003))
+
         self.risk_manager = RiskManager(
+            fee_rate=self.fee_rate,
+            slippage_rate=self.slippage_rate,
             initial_balance=self.config.get("initial_balance", 10000),
             max_risk_per_trade=self.risk_per_trade,
             max_daily_loss=self.daily_loss_limit,
@@ -184,13 +186,16 @@ class QuotexTradingBot:
             "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"],
             "timeframe": "1m",
             "risk_per_trade": 0.02,  # 2% risk per trade
-            "api_key": "your_api_key_here",
-            "api_secret": "your_api_secret_here",
             "paper_trading": True,
+            "paper_fee_rate": 0.001,
+            "paper_slippage_rate": 0.0003,
+            "paper_allow_shorts": True,
+            "min_confidence": 0.6,
+            "min_reward_to_cost_ratio": 0,
             "strategies": {
                 "ma_crossover": {"enabled": True, "ema_short": 9, "ema_long": 21},
                 "ma_crossover_long": {"enabled": True, "ema_short": 50, "ema_long": 200},
-                "rsi": {"enabled": True, "oversold": 30, "overbought": 70},
+                "rsi": {"enabled": True, "oversold": 30, "overbought": 70, "period": 14},
                 "bollinger": {"enabled": True, "period": 20, "std_dev": 2},
                 "mean_reversion": {"enabled": True, "threshold": 2.0},
                 "scalping": {"enabled": True, "min_profit": 0.5}
@@ -226,7 +231,7 @@ class QuotexTradingBot:
             )
         except Exception as e:
             logger.error(f"Failed to initialize exchange: {e}")
-            return apply_env_overrides(default_config)
+            raise
 
     async def fetch_market_data(self, symbol: str, limit: int = 100) -> Optional[pd.DataFrame]:
         """Fetch recent market data for a symbol"""
@@ -272,18 +277,29 @@ class QuotexTradingBot:
             prev_ema_9 = ema_9.iloc[-2]
             prev_ema_21 = ema_21.iloc[-2]
 
+            # A cross that agrees with the bigger trend (price vs EMA 50) is
+            # more convincing than one against it.
+            trend_ema = TechnicalIndicators.ema(df['close'], 50).iloc[-1]
+            last_close = df['close'].iloc[-1]
+
             # Golden Cross (Buy signal)
             if prev_ema_9 <= prev_ema_21 and current_ema_9 > current_ema_21:
+                with_trend = bool(pd.notna(trend_ema) and last_close > trend_ema)
                 return self.create_signal(
                     symbol, SignalType.BUY, TradingStrategy.MA_CROSSOVER,
-                    df['close'].iloc[-1], "Golden Cross: EMA 9 crossed above EMA 21"
+                    last_close, "Golden Cross: EMA 9 crossed above EMA 21"
+                    + (" (with trend)" if with_trend else " (against trend)"),
+                    confidence=self.strength_confidence(0.6 if with_trend else 0.1),
                 )
 
             # Death Cross (Sell signal)
             elif prev_ema_9 >= prev_ema_21 and current_ema_9 < current_ema_21:
+                with_trend = bool(pd.notna(trend_ema) and last_close < trend_ema)
                 return self.create_signal(
                     symbol, SignalType.SELL, TradingStrategy.MA_CROSSOVER,
-                    df['close'].iloc[-1], "Death Cross: EMA 9 crossed below EMA 21"
+                    last_close, "Death Cross: EMA 9 crossed below EMA 21"
+                    + (" (with trend)" if with_trend else " (against trend)"),
+                    confidence=self.strength_confidence(0.6 if with_trend else 0.1),
                 )
 
         # 50/200 EMA Crossover (Long-term trend)
@@ -307,15 +323,18 @@ class QuotexTradingBot:
 
     def calculate_rsi_signal(self, df: pd.DataFrame, symbol: str) -> Optional[TradingSignal]:
         """Calculate RSI-based signals"""
-        if len(df) < 20:
-            return None
-
         rsi_config = self.config["strategies"]["rsi"]
         if not rsi_config["enabled"]:
             return None
 
-        rsi = TechnicalIndicators.rsi(df['close'])
+        period = int(rsi_config.get("period", 14))
+        if period < 2 or len(df) < max(20, period * 2):
+            return None
+
+        rsi = TechnicalIndicators.rsi(df['close'], period)
         current_rsi = rsi.iloc[-1]
+        if pd.isna(current_rsi):
+            return None
 
         # Volume confirmation
         current_volume = df['volume'].iloc[-1]
@@ -324,16 +343,21 @@ class QuotexTradingBot:
 
         # Oversold (Buy signal)
         if current_rsi < rsi_config["oversold"] and volume_confirmation:
+            depth = (rsi_config["oversold"] - current_rsi) / rsi_config["oversold"]
             return self.create_signal(
                 symbol, SignalType.BUY, TradingStrategy.RSI_OVERSOLD,
-                df['close'].iloc[-1], f"RSI Oversold: {current_rsi:.2f} with volume confirmation"
+                df['close'].iloc[-1], f"RSI Oversold: {current_rsi:.2f} with volume confirmation",
+                confidence=self.strength_confidence(depth / 0.5),
             )
 
         # Overbought (Sell signal)
         elif current_rsi > rsi_config["overbought"] and volume_confirmation:
+            room = 100 - rsi_config["overbought"]
+            depth = (current_rsi - rsi_config["overbought"]) / room
             return self.create_signal(
                 symbol, SignalType.SELL, TradingStrategy.RSI_OVERBOUGHT,
-                df['close'].iloc[-1], f"RSI Overbought: {current_rsi:.2f} with volume confirmation"
+                df['close'].iloc[-1], f"RSI Overbought: {current_rsi:.2f} with volume confirmation",
+                confidence=self.strength_confidence(depth / 0.5),
             )
 
         return None
@@ -361,19 +385,23 @@ class QuotexTradingBot:
         current_volume = df['volume'].iloc[-1]
         avg_volume = TechnicalIndicators.volume_sma(df['volume']).iloc[-1]
         volume_confirmation = current_volume > avg_volume * 1.5
+        volume_ratio = current_volume / avg_volume if avg_volume > 0 else 0.0
+        breakout_confidence = self.strength_confidence((volume_ratio - 1.5) / 1.5)
 
         # Upper band breakout (Buy signal)
         if df['close'].iloc[-2] <= prev_upper and current_price > current_upper and volume_confirmation:
             return self.create_signal(
                 symbol, SignalType.BUY, TradingStrategy.BOLLINGER_BREAKOUT,
-                current_price, f"Upper Band Breakout with high volume"
+                current_price, f"Upper Band Breakout with high volume",
+                confidence=breakout_confidence,
             )
 
         # Lower band breakdown (Sell signal)
         elif df['close'].iloc[-2] >= prev_lower and current_price < current_lower and volume_confirmation:
             return self.create_signal(
                 symbol, SignalType.SELL, TradingStrategy.BOLLINGER_BREAKOUT,
-                current_price, f"Lower Band Breakdown with high volume"
+                current_price, f"Lower Band Breakdown with high volume",
+                confidence=breakout_confidence,
             )
 
         return None
@@ -412,18 +440,23 @@ class QuotexTradingBot:
         # Z-score (how many standard deviations from mean)
         z_score = (current_price - mean_price) / std_price
 
+        threshold = config["threshold"]
+        stretch = (abs(z_score) - threshold) / threshold
+
         # Buy when price is significantly below mean.
-        if z_score < -config["threshold"]:
+        if z_score < -threshold:
             return self.create_signal(
                 symbol, SignalType.BUY, TradingStrategy.MEAN_REVERSION,
-                current_price, f"Mean Reversion: Price {z_score:.2f} std below mean"
+                current_price, f"Mean Reversion: Price {z_score:.2f} std below mean",
+                confidence=self.strength_confidence(stretch / 0.5),
             )
 
         # Sell when price is significantly above mean.
-        elif z_score > config["threshold"]:
+        elif z_score > threshold:
             return self.create_signal(
                 symbol, SignalType.SELL, TradingStrategy.MEAN_REVERSION,
-                current_price, f"Mean Reversion: Price {z_score:.2f} std above mean"
+                current_price, f"Mean Reversion: Price {z_score:.2f} std above mean",
+                confidence=self.strength_confidence(stretch / 0.5),
             )
 
         return None
@@ -470,15 +503,28 @@ class QuotexTradingBot:
             if price_change > 0:
                 return self.create_signal(
                     symbol, SignalType.BUY, TradingStrategy.SCALPING,
-                    df['close'].iloc[-1], f"Scalping: Quick upward momentum {price_change:.2f}%", confidence=0.6
+                    df['close'].iloc[-1], f"Scalping: Quick upward momentum {price_change:.2f}%",
+                    confidence=self.strength_confidence(
+                        (abs(price_change) - config["min_profit"]) / config["min_profit"]
+                    ),
                 )
             else:
                 return self.create_signal(
                     symbol, SignalType.SELL, TradingStrategy.SCALPING,
-                    df['close'].iloc[-1], f"Scalping: Quick downward momentum {price_change:.2f}%", confidence=0.6
+                    df['close'].iloc[-1], f"Scalping: Quick downward momentum {price_change:.2f}%",
+                    confidence=self.strength_confidence(
+                        (abs(price_change) - config["min_profit"]) / config["min_profit"]
+                    ),
                 )
 
         return None
+
+    @staticmethod
+    def strength_confidence(strength: float) -> float:
+        """Map signal strength (0 = just triggered, 1 = very strong) to a
+        confidence between 0.55 and 0.90."""
+        strength = min(1.0, max(0.0, float(strength)))
+        return round(0.55 + 0.35 * strength, 3)
 
     def create_signal(
         self,
@@ -560,16 +606,46 @@ class QuotexTradingBot:
         )
 
 
+    def round_trip_cost_fraction(self) -> float:
+        """Worst-case cost of one trade as a fraction of its value:
+        fees both ways plus slippage on a market entry and a stop exit."""
+        return 2 * self.fee_rate + 2 * self.slippage_rate
+
     def filter_signals(self, signals: List[TradingSignal]) -> List[TradingSignal]:
-        """Filter signals using confidence and risk checks before resolving conflicts."""
+        """Keep signals that pass confidence, cost and risk checks, then merge
+        same-direction duplicates and resolve opposing ones."""
+        min_confidence = float(self.config.get("min_confidence", 0.6))
+        allow_shorts = bool(self.config.get("paper_allow_shorts", True))
+        min_ratio = float(self.config.get("min_reward_to_cost_ratio", 0) or 0)
+        cost = self.round_trip_cost_fraction()
+
         filtered_signals = []
 
         for signal in signals:
             if signal.signal_type == SignalType.HOLD:
                 continue
 
-            if signal.confidence < 0.6:
+            if signal.confidence < min_confidence:
                 continue
+
+            if signal.signal_type == SignalType.SELL and not allow_shorts:
+                logger.info(
+                    "Skipped SELL signal for %s: shorting is turned off",
+                    signal.symbol,
+                )
+                continue
+
+            # Skip trades whose target barely covers the cost of making them.
+            if min_ratio > 0 and cost > 0 and signal.entry_price > 0:
+                reward = abs(signal.take_profit - signal.entry_price) / signal.entry_price
+                if reward / cost < min_ratio:
+                    logger.info(
+                        "Skipped %s signal for %s: target is only %.1fx the "
+                        "trading cost (need %.1fx)",
+                        signal.signal_type.value, signal.symbol,
+                        reward / cost, min_ratio,
+                    )
+                    continue
 
             # Check risk eligibility before changing existing filtered signals.
             side = (
@@ -605,13 +681,43 @@ class QuotexTradingBot:
                     key=lambda existing: existing.confidence,
                 )
 
-                if signal.confidence <= strongest_conflict.confidence:
+                if signal.confidence < strongest_conflict.confidence:
                     continue
 
                 filtered_signals = [
                     existing for existing in filtered_signals
                     if existing not in conflicting
                 ]
+
+                if signal.confidence == strongest_conflict.confidence:
+                    # Equally strong opposite views: trade neither.
+                    logger.info(
+                        "Dropped conflicting %s signals for %s: equal confidence",
+                        signal.signal_type.value, signal.symbol,
+                    )
+                    continue
+
+            # Same symbol and direction from another strategy: merge into one
+            # signal, keeping the stronger one and adding a bonus for agreement.
+            duplicate_at = next(
+                (
+                    position for position, existing in enumerate(filtered_signals)
+                    if existing.symbol == signal.symbol
+                    and existing.signal_type == signal.signal_type
+                ),
+                None,
+            )
+            if duplicate_at is not None:
+                existing = filtered_signals[duplicate_at]
+                winner, other = (
+                    (signal, existing)
+                    if signal.confidence > existing.confidence
+                    else (existing, signal)
+                )
+                winner.confidence = min(0.95, round(winner.confidence + 0.05, 3))
+                winner.reasoning += f" | Also signalled by {other.strategy.value}"
+                filtered_signals[duplicate_at] = winner
+                continue
 
             filtered_signals.append(signal)
 
@@ -825,10 +931,14 @@ class QuotexTradingBot:
 
         # Update existing simulated positions first.
         if getattr(self, "_gap_detected", False):
-            self.risk_manager.update_positions(current_prices, gap=True)
+            self.risk_manager.update_positions(
+                current_prices, gap=True, candles=self.price_data
+            )
             logger.warning("Gap guard: new entries skipped this cycle")
             return
-        self.risk_manager.update_positions(current_prices)
+        self.risk_manager.update_positions(
+            current_prices, candles=self.price_data
+        )
 
         # Respect the risk manager's emergency and daily stop conditions.
         should_stop, reason = self.risk_manager.should_stop_trading()
@@ -1028,7 +1138,7 @@ class QuotexTradingBot:
 
 # Main execution
 if __name__ == "__main__":
-    bot = QuotexTradingBot()
+    bot = ZenitramBot()
 
     try:
         asyncio.run(bot.start_trading())

@@ -23,13 +23,13 @@ def test_bot_uses_project_root_for_risk_state_file(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main_trading_bot, "RiskManager", FakeRiskManager)
     monkeypatch.setattr(
-        main_trading_bot.QuotexTradingBot,
+        main_trading_bot.ZenitramBot,
         "initialize_exchange",
         lambda self: None,
     )
     monkeypatch.chdir(tmp_path)
 
-    main_trading_bot.QuotexTradingBot(config_path=str(config_path))
+    main_trading_bot.ZenitramBot(config_path=str(config_path))
 
     project_root = os.path.dirname(os.path.abspath(main_trading_bot.__file__))
     assert captured["risk_state_file"] == os.path.join(

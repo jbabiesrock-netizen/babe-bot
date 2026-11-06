@@ -7,7 +7,7 @@ import pandas as pd
 import csv
 import json
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 import logging
@@ -15,6 +15,26 @@ import os
 from dataclasses import dataclass, asdict
 
 logger = logging.getLogger(__name__)
+
+# Column order of trade_history.csv. If an existing file has a different
+# header it is moved to archive/ so old and new formats are never mixed.
+TRADE_FIELDS = [
+    "Date Opened",
+    "Date Closed",
+    "Trading Pair",
+    "Direction",
+    "Entry Price",
+    "Closing Price",
+    "Trade Size",
+    "Stop Loss",
+    "Take Profit",
+    "Gross P&L",
+    "Fees",
+    "Profit / Loss",
+    "Trade Result",
+    "Why It Closed",
+    "Strategy",
+]
 
 @dataclass
 class Position:
@@ -30,6 +50,10 @@ class Position:
     realized_pnl: float = 0.0
     status: str = 'open'  # 'open', 'closed'
     strategy: str = "unknown"  # which rule opened the position
+    signal_price: float = 0.0  # price the signal asked for, before slippage
+    entry_fee: float = 0.0     # fee paid on entry
+    fees: float = 0.0          # entry + exit fees, set when the trade closes
+    gross_pnl: float = 0.0     # profit before fees, set when the trade closes
 
 @dataclass
 class RiskMetrics:
@@ -48,7 +72,20 @@ class RiskManager:
                  max_daily_loss: float = 0.05, max_open_positions: int = 3,
                  max_trades_per_hour: int = 10,
                  trade_history_file: str = "trade_history.csv",
-                 risk_state_file: str = "risk_state.json"):
+                 risk_state_file: str = "risk_state.json",
+                 fee_rate: float = 0.0,
+                 slippage_rate: float = 0.0):
+        # Simulated trading costs, as a fraction of trade value (0.001 = 0.1%).
+        # fee_rate is charged on entry and exit. slippage_rate makes market
+        # orders (entries, stop losses, emergency closes) fill slightly worse
+        # than the quoted price. Take-profit limit orders fill at their price.
+        for name, value in (("fee_rate", fee_rate),
+                            ("slippage_rate", slippage_rate)):
+            if (isinstance(value, bool) or not np.isfinite(value)
+                    or not 0 <= value < 0.05):
+                raise ValueError(f"{name} must be between 0 and 0.05")
+        self.fee_rate = float(fee_rate)
+        self.slippage_rate = float(slippage_rate)
         self.current_balance = initial_balance
         self.initial_balance = initial_balance
         self.max_risk_per_trade = max_risk_per_trade
@@ -73,6 +110,7 @@ class RiskManager:
         self.total_loss = 0.0
         self.peak_balance = initial_balance
         self.max_drawdown = 0.0
+        self._ensure_journal_schema()
         self.load_risk_state()
 
     def reset_daily_metrics(self):
@@ -121,6 +159,10 @@ class RiskManager:
                         if d.get("close_time") else None),
             status=str(d["status"]),
             strategy=str(d.get("strategy") or "unknown"),
+            signal_price=float(d.get("signal_price") or 0.0),
+            entry_fee=float(d.get("entry_fee") or 0.0),
+            fees=float(d.get("fees") or 0.0),
+            gross_pnl=float(d.get("gross_pnl") or 0.0),
             **numbers,
         )
 
@@ -285,6 +327,37 @@ class RiskManager:
         self.daily_loss = daily_loss
         logger.info("Daily risk state restored successfully.")
 
+    def _ensure_journal_schema(self):
+        """Move a trade journal with an out-of-date header into archive/."""
+        path = self.trade_history_file
+        try:
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                return
+            with open(path, newline="", encoding="utf-8") as f:
+                header = next(csv.reader(f), [])
+            if header == TRADE_FIELDS:
+                return
+            archive_dir = os.path.join(
+                os.path.dirname(os.path.abspath(path)), "archive"
+            )
+            os.makedirs(archive_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            destination = os.path.join(
+                archive_dir, f"trade_history_{stamp}_old-format.csv"
+            )
+            os.replace(path, destination)
+            logger.warning(
+                "Trade journal had an old format; archived it to %s", destination
+            )
+        except OSError:
+            logger.exception("Could not check or archive the trade journal")
+
+    def _slipped(self, price: float, side: str, opening: bool) -> float:
+        """Apply adverse slippage: buys fill higher, sells fill lower."""
+        pays_more = (side.lower() == 'buy') == opening
+        factor = 1 + self.slippage_rate if pays_more else 1 - self.slippage_rate
+        return price * factor
+
     def calculate_position_size(self, entry_price: float, stop_loss: float,
                                 side: str) -> float:
         """Calculate position size with input and risk validation"""
@@ -409,6 +482,20 @@ class RiskManager:
             logger.warning(f"Cannot open position for {symbol}: {reason}")
             return None
 
+        # Market entries fill slightly worse than the quoted price.
+        signal_price = entry_price
+        entry_price = self._slipped(signal_price, side, opening=True)
+        if side.lower() == 'buy':
+            levels_ok = stop_loss < entry_price < take_profit
+        else:
+            levels_ok = take_profit < entry_price < stop_loss
+        if not levels_ok:
+            logger.warning(
+                f"Cannot open {symbol}: filled price {entry_price} is outside "
+                f"its stop-loss and take-profit levels"
+            )
+            return None
+
         # Calculate position size
         position_size = self.calculate_position_size(entry_price, stop_loss, side)
         if position_size <= 0:
@@ -434,7 +521,9 @@ class RiskManager:
             stop_loss=stop_loss,
             take_profit=take_profit,
             entry_time=datetime.now(),
-            strategy=str(strategy or "unknown")
+            strategy=str(strategy or "unknown"),
+            signal_price=signal_price,
+            entry_fee=position_size * entry_price * self.fee_rate,
         )
 
         self.positions.append(position)
@@ -449,9 +538,76 @@ class RiskManager:
         logger.info(f"Opened {side} position for {symbol}: {position_size:.6f} at {entry_price}")
         return position
 
+    def _bars_since_entry(self, position: Position, candles):
+        """Return (low, high) of each candle that opened after the entry.
+
+        None means no usable candle data, so only the latest price is known.
+        """
+        df = (candles or {}).get(position.symbol)
+        if (not isinstance(df, pd.DataFrame) or df.empty
+                or not isinstance(df.index, pd.DatetimeIndex)
+                or not {"high", "low"}.issubset(df.columns)):
+            return None
+        entry = position.entry_time
+        entry_utc = pd.Timestamp(entry.astimezone(timezone.utc)).tz_localize(None)
+        index = df.index
+        if index.tz is not None:
+            index = index.tz_convert("UTC").tz_localize(None)
+        recent = df.loc[index >= entry_utc, ["low", "high"]].astype(float).dropna()
+        return list(zip(recent["low"], recent["high"]))
+
+    def _check_exit(self, position: Position, current_price: float,
+                    candles, gap: bool):
+        """Decide whether a stop or target was reached.
+
+        Returns (reason, reference_price) or None. Candle highs and lows are
+        used so a wick between two scans still triggers the order, as it would
+        on a real exchange. If one candle touched both levels the stop is
+        assumed to have come first. Orders fill at their own level; market
+        slippage is added later when the position closes.
+        """
+        is_buy = position.side.lower() == 'buy'
+        stop, target = position.stop_loss, position.take_profit
+
+        def touched(low: float, high: float):
+            if is_buy:
+                stop_hit, target_hit = low <= stop, high >= target
+            else:
+                stop_hit, target_hit = high >= stop, low <= target
+            if stop_hit:
+                return "Stop loss hit"
+            if target_hit:
+                return "Take profit hit"
+            return None
+
+        bars = self._bars_since_entry(position, candles)
+        reason = None
+        if bars is not None:
+            for low, high in bars:
+                reason = touched(low, high)
+                if reason:
+                    break
+        if reason is None:
+            reason = touched(current_price, current_price)
+        if reason is None:
+            return None
+
+        level = stop if reason == "Stop loss hit" else target
+        if bars is not None or gap:
+            reference = level  # the resting order filled at its level
+        else:
+            reference = current_price
+        if gap:
+            reason += " (gap)"
+        return reason, reference
+
     def update_positions(self, current_prices: Dict[str, float],
-                         gap: bool = False):
-        """Update all open positions with current prices"""
+                         gap: bool = False, candles=None):
+        """Update all open positions with current prices.
+
+        candles (optional) maps symbol -> OHLC DataFrame so stops and targets
+        can trigger on wicks between scans.
+        """
         has_price_update = any(
             p.status == "open" and p.symbol in current_prices
             for p in self.positions
@@ -493,35 +649,11 @@ class RiskManager:
                     self.max_drawdown = max(self.max_drawdown, drawdown)
 
                 # Check for stop loss or take profit
-                should_close = False
-                close_reason = ""
-
-                if position.side.lower() == 'buy':
-                    if current_price <= position.stop_loss:
-                        should_close = True
-                        close_reason = "Stop loss hit"
-                    elif current_price >= position.take_profit:
-                        should_close = True
-                        close_reason = "Take profit hit"
-                else:
-                    if current_price >= position.stop_loss:
-                        should_close = True
-                        close_reason = "Stop loss hit"
-                    elif current_price <= position.take_profit:
-                        should_close = True
-                        close_reason = "Take profit hit"
-
-                if should_close:
-                    exit_price = current_price
-                    if gap:
-                        # The bot was not watching. Fill at the planned
-                        # stop or target, as a resting exchange order would.
-                        exit_price = (
-                            position.stop_loss
-                            if close_reason == "Stop loss hit"
-                            else position.take_profit
-                        )
-                        close_reason += " (gap)"
+                outcome = self._check_exit(
+                    position, current_price, candles, gap
+                )
+                if outcome is not None:
+                    close_reason, exit_price = outcome
                     self.close_position(position, exit_price, close_reason)
 
         if has_price_update:
@@ -532,11 +664,20 @@ class RiskManager:
         if position.status != 'open':
             return
 
-        # Calculate realized P&L
+        # Stops and emergency closes are market orders and slip; take-profit
+        # limit orders fill at their price.
+        if not reason.startswith("Take profit"):
+            exit_price = self._slipped(exit_price, position.side, opening=False)
+
+        # Calculate realized P&L after fees
         if position.side.lower() == 'buy':
-            position.realized_pnl = (exit_price - position.entry_price) * position.size
+            gross = (exit_price - position.entry_price) * position.size
         else:
-            position.realized_pnl = (position.entry_price - exit_price) * position.size
+            gross = (position.entry_price - exit_price) * position.size
+        exit_fee = position.size * exit_price * self.fee_rate
+        position.gross_pnl = gross
+        position.fees = position.entry_fee + exit_fee
+        position.realized_pnl = gross - position.fees
 
         position.status = 'closed'
         position.close_time = datetime.now()
@@ -586,21 +727,7 @@ class RiskManager:
         self.closed_positions.append(position)
         # Save a readable record of the completed paper trade
         try:
-            trade_fields = [
-                "Date Opened",
-                "Date Closed",
-                "Trading Pair",
-                "Direction",
-                "Entry Price",
-                "Closing Price",
-                "Trade Size",
-                "Stop Loss",
-                "Take Profit",
-                "Profit / Loss",
-                "Trade Result",
-                "Why It Closed",
-                "Strategy",
-            ]
+            self._ensure_journal_schema()
 
             trade_result = (
                 "Profit" if position.realized_pnl > 0
@@ -618,6 +745,8 @@ class RiskManager:
                 "Trade Size": round(position.size, 8),
                 "Stop Loss": round(position.stop_loss, 8),
                 "Take Profit": round(position.take_profit, 8),
+                "Gross P&L": round(position.gross_pnl, 2),
+                "Fees": round(position.fees, 2),
                 "Profit / Loss": round(position.realized_pnl, 2),
                 "Trade Result": trade_result,
                 "Why It Closed": reason,
@@ -632,7 +761,7 @@ class RiskManager:
             ) as history_file:
                 writer = csv.DictWriter(
                     history_file,
-                    fieldnames=trade_fields
+                    fieldnames=TRADE_FIELDS
                 )
 
                 if history_file.tell() == 0:
@@ -644,7 +773,8 @@ class RiskManager:
             logger.exception("Could not save the completed trade to the journal")
 
         logger.info(f"Closed {position.side} position for {position.symbol} at {exit_price} "
-                   f"P&L: {position.realized_pnl:.2f} Reason: {reason}")
+                   f"P&L: {position.realized_pnl:.2f} (fees {position.fees:.2f}) "
+                   f"Reason: {reason}")
         self.save_risk_state()
 
     def close_all_positions(self, current_prices: Dict[str, float]):

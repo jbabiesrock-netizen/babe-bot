@@ -4,7 +4,7 @@ import pytest
 import main_trading_bot
 
 from main_trading_bot import (
-    QuotexTradingBot,
+    ZenitramBot,
     SignalType,
     TradingSignal,
     TradingStrategy,
@@ -14,7 +14,7 @@ from main_trading_bot import (
 @pytest.fixture
 def bot(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        QuotexTradingBot,
+        ZenitramBot,
         "initialize_exchange",
         lambda self: None,
     )
@@ -26,13 +26,17 @@ def bot(tmp_path, monkeypatch):
     def isolated_risk_manager(**kwargs):
         kwargs["trade_history_file"] = str(tmp_path / "trade_history.csv")
         kwargs["risk_state_file"] = str(tmp_path / "risk_state.json")
+        # These older tests check exact profit-and-loss numbers, so they run
+        # without trading costs. Cost behaviour is tested in test_trading_costs.py.
+        kwargs["fee_rate"] = 0.0
+        kwargs["slippage_rate"] = 0.0
         return real_risk_manager(**kwargs)
 
     monkeypatch.setattr(
         main_trading_bot, "RiskManager", isolated_risk_manager
     )
 
-    instance = QuotexTradingBot()
+    instance = ZenitramBot()
     instance.config["paper_trading"] = True
     assert instance.risk_manager.risk_state_file == str(
         tmp_path / "risk_state.json"
@@ -489,9 +493,9 @@ def test_invalid_price_age_limit_blocks_execution(
     update_calls = []
     original_update = manager.update_positions
 
-    def record_update(prices):
+    def record_update(prices, **kwargs):
         update_calls.append(dict(prices))
-        return original_update(prices)
+        return original_update(prices, **kwargs)
 
     monkeypatch.setattr(manager, "update_positions", record_update)
 

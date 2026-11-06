@@ -7,6 +7,7 @@ blocked in the code.
 
 - **Pairs:** BTC/USD, ETH/USD, SOL/USD, XRP/USD
 - **Data:** public 1-minute candles from Coinbase via `ccxt` (no account needed)
+- **Costs:** simulated fees and slippage on every trade (see below)
 - **Dashboard:** http://127.0.0.1:8050
 
 ## Run it
@@ -40,6 +41,42 @@ Each trade records which strategy opened it in `trade_history.csv`.
 Stop loss is 2x ATR and take profit is 3x ATR. Position size risks up to 2% of
 the balance but is capped at 10% of the balance per position.
 
+**Confidence** (0.55 to 0.90) reflects how strong each signal is: how far RSI or
+the z-score went past its threshold, how big the volume spike was, whether an EMA
+cross agrees with the bigger trend. If several strategies agree on the same pair
+and direction, they merge into one signal with a +0.05 bonus. Equally confident
+opposite signals cancel out. Signals below `min_confidence` (default 0.6) are
+skipped.
+
+## How trades are simulated
+
+| Setting in `config.json` | Default | Meaning |
+|---|---|---|
+| `paper_fee_rate` | 0.001 | Fee per side, as a fraction of trade value (0.1%) |
+| `paper_slippage_rate` | 0.0003 | Market orders (entries, stop losses) fill this much worse |
+| `paper_allow_shorts` | true | Real spot accounts cannot sell what they do not own. Set false to take BUY signals only |
+| `min_confidence` | 0.6 | Skip weaker signals |
+| `min_reward_to_cost_ratio` | 0 (off) | Skip trades whose target is less than this many times the round-trip cost |
+
+- Take-profit orders fill at their price. Stop losses and entries slip.
+- Stops and targets are checked against each candle's high and low, not only the
+  latest price, so a wick between two scans still triggers them. If one candle
+  touched both levels, the stop is assumed to have come first.
+- `trade_history.csv` records Gross P&L, Fees and the net Profit / Loss.
+- Check your exchange's real fee tier and set `paper_fee_rate` to match.
+  Typical taker fees run from about 0.05% to 0.6% per side.
+
+Not simulated: partial fills, order-book depth, exchange outages, funding fees
+on futures, and taxes.
+
+## Starting a clean run
+
+Costs change what every trade earns, so old results are not comparable. With the
+bot stopped, run `python archive_run.py` once. It moves `trade_history.csv` and
+`risk_state.json` into `archive/` (nothing is deleted) and the next start begins
+a fresh $10,000 run. A trade journal in an older format is archived
+automatically.
+
 ## Risk limits (`config.json`)
 
 - Max 3 open positions, one per pair
@@ -60,5 +97,5 @@ pytest
 
 ## Disclaimer
 
-Educational project. Paper results do not include fees, slippage or spreads, so
-they overstate what real trading would earn. Nothing here is financial advice.
+Educational project. Paper trading is kinder than real trading: it cannot model
+every real-world cost or failure. Nothing here is financial advice.
