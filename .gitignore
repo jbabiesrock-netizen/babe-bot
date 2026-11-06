@@ -64,3 +64,6 @@ backups/
 
 # Allow the env template
 !.env.example
+
+# Archived trade history and account snapshots
+archive/

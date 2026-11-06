@@ -1,10 +1,18 @@
 {
-    "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"],
+    "symbols": [
+        "BTC/USD",
+        "ETH/USD",
+        "SOL/USD",
+        "XRP/USD"
+    ],
     "timeframe": "1m",
     "risk_per_trade": 0.02,
-    "api_key": "your_quotex_api_key_here",
-    "api_secret": "your_quotex_api_secret_here",
     "paper_trading": true,
+    "paper_fee_rate": 0.001,
+    "paper_slippage_rate": 0.0003,
+    "paper_allow_shorts": true,
+    "min_confidence": 0.6,
+    "min_reward_to_cost_ratio": 0,
     "initial_balance": 10000,
     "max_position_size": 0.1,
     "daily_loss_limit": 0.05,
