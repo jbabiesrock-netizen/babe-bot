@@ -761,3 +761,60 @@ def test_future_dated_state_blocks_initialization(tmp_path):
         RiskManager(**kwargs)
 
     assert state_file.read_text(encoding="utf-8") == contents
+
+
+# --- Added: strategy logging and gap guard ---------------------------------
+import pytest
+
+
+def test_open_position_records_strategy(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110, strategy="RSI_OVERSOLD"
+    )
+    assert position is not None
+    assert position.strategy == "RSI_OVERSOLD"
+
+
+def test_old_saved_position_without_strategy_loads_as_unknown(risk_manager):
+    position = risk_manager.open_position(
+        "BTC/USDT", "buy", 100, 95, 110, strategy="RSI_OVERSOLD"
+    )
+    saved = risk_manager._position_to_dict(position)
+    assert saved["strategy"] == "RSI_OVERSOLD"
+    del saved["strategy"]
+    restored = risk_manager._position_from_dict(saved)
+    assert restored.strategy == "unknown"
+
+
+def test_normal_close_fills_at_market_price(risk_manager):
+    position = risk_manager.open_position("BTC/USDT", "buy", 100, 95, 110)
+    risk_manager.update_positions({"BTC/USDT": 50})
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx((50 - 100) * position.size)
+
+
+def test_gap_buy_stop_fills_at_stop_price(risk_manager):
+    position = risk_manager.open_position("BTC/USDT", "buy", 100, 95, 110)
+    risk_manager.update_positions({"BTC/USDT": 50}, gap=True)
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx((95 - 100) * position.size)
+
+
+def test_gap_sell_stop_fills_at_stop_price(risk_manager):
+    position = risk_manager.open_position("BTC/USDT", "sell", 100, 105, 90)
+    risk_manager.update_positions({"BTC/USDT": 120}, gap=True)
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx((100 - 105) * position.size)
+
+
+def test_gap_take_profit_fills_at_target_price(risk_manager):
+    position = risk_manager.open_position("BTC/USDT", "buy", 100, 95, 110)
+    risk_manager.update_positions({"BTC/USDT": 130}, gap=True)
+    assert position.status == "closed"
+    assert position.realized_pnl == pytest.approx((110 - 100) * position.size)
+
+
+def test_gap_flag_leaves_positions_inside_their_range_open(risk_manager):
+    position = risk_manager.open_position("BTC/USDT", "buy", 100, 95, 110)
+    risk_manager.update_positions({"BTC/USDT": 101}, gap=True)
+    assert position.status == "open"

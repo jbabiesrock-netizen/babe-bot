@@ -84,6 +84,7 @@ class TradingDashboard:
                         'closed': None,
                         'pnl': p.unrealized_pnl,
                         'result': 'Open',
+                        'strategy': getattr(p, 'strategy', 'unknown'),
                     })
 
             path = getattr(self.bot.risk_manager, 'trade_history_file', None) or os.path.join(
@@ -101,6 +102,7 @@ class TradingDashboard:
                                 'closed': local_to_utc_iso(datetime.fromisoformat(r['Date Closed'])),
                                 'pnl': float(r['Profit / Loss']),
                                 'result': r['Why It Closed'],
+                                'strategy': (r.get('Strategy') or '').strip(),
                             })
                         except (KeyError, ValueError):
                             continue

@@ -29,6 +29,7 @@ class Position:
     unrealized_pnl: float = 0.0
     realized_pnl: float = 0.0
     status: str = 'open'  # 'open', 'closed'
+    strategy: str = "unknown"  # which rule opened the position
 
 @dataclass
 class RiskMetrics:
@@ -119,6 +120,7 @@ class RiskManager:
             close_time=(datetime.fromisoformat(d["close_time"])
                         if d.get("close_time") else None),
             status=str(d["status"]),
+            strategy=str(d.get("strategy") or "unknown"),
             **numbers,
         )
 
@@ -369,7 +371,8 @@ class RiskManager:
         return True, "Position can be opened"
 
     def open_position(self, symbol: str, side: str, entry_price: float,
-                     stop_loss: float, take_profit: float) -> Optional[Position]:
+                     stop_loss: float, take_profit: float,
+                     strategy: str = "unknown") -> Optional[Position]:
         """Open a new trading position"""
                 # Validate symbol
         if not isinstance(symbol, str) or not symbol.strip():
@@ -430,7 +433,8 @@ class RiskManager:
             size=position_size,
             stop_loss=stop_loss,
             take_profit=take_profit,
-            entry_time=datetime.now()
+            entry_time=datetime.now(),
+            strategy=str(strategy or "unknown")
         )
 
         self.positions.append(position)
@@ -445,7 +449,8 @@ class RiskManager:
         logger.info(f"Opened {side} position for {symbol}: {position_size:.6f} at {entry_price}")
         return position
 
-    def update_positions(self, current_prices: Dict[str, float]):
+    def update_positions(self, current_prices: Dict[str, float],
+                         gap: bool = False):
         """Update all open positions with current prices"""
         has_price_update = any(
             p.status == "open" and p.symbol in current_prices
@@ -507,7 +512,17 @@ class RiskManager:
                         close_reason = "Take profit hit"
 
                 if should_close:
-                    self.close_position(position, current_price, close_reason)
+                    exit_price = current_price
+                    if gap:
+                        # The bot was not watching. Fill at the planned
+                        # stop or target, as a resting exchange order would.
+                        exit_price = (
+                            position.stop_loss
+                            if close_reason == "Stop loss hit"
+                            else position.take_profit
+                        )
+                        close_reason += " (gap)"
+                    self.close_position(position, exit_price, close_reason)
 
         if has_price_update:
             self.save_risk_state()
@@ -584,6 +599,7 @@ class RiskManager:
                 "Profit / Loss",
                 "Trade Result",
                 "Why It Closed",
+                "Strategy",
             ]
 
             trade_result = (
@@ -605,6 +621,7 @@ class RiskManager:
                 "Profit / Loss": round(position.realized_pnl, 2),
                 "Trade Result": trade_result,
                 "Why It Closed": reason,
+                "Strategy": position.strategy,
             }
 
             with open(
