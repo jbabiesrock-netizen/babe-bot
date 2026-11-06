@@ -919,7 +919,7 @@ nowrap; }
                 } else {
                     html = '<div style="overflow-x:auto"><table class="trades-table"><thead><tr>' +
                         '<th>Pair</th><th>Side</th><th>Entry</th><th>Opened</th><th>Closed</th>' +
-                        '<th>P&amp;L</th><th>Status</th></tr></thead><tbody>';
+                        '<th>P&amp;L</th><th>Status</th><th>Strategy</th></tr></thead><tbody>';
                     data.forEach(function(t) {
                         const pnl = Number(t.pnl) || 0;
                         const pnlColor = pnl > 0 ? 'var(--green)' : pnl < 0 ? 'var(--red)' : 'inherit';
@@ -935,6 +935,7 @@ nowrap; }
                             <td>${closedCell}</td>
                             <td style="color:${pnlColor}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}</td>
                             <td>${escapeHtml(t.result)}</td>
+                            <td>${escapeHtml(t.strategy || '—')}</td>
                         </tr>`;
                     });
                     html += '</tbody></table></div>';

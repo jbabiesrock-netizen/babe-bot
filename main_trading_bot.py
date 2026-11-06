@@ -824,6 +824,10 @@ class QuotexTradingBot:
                 logger.warning("Could not read latest price for %s", symbol)
 
         # Update existing simulated positions first.
+        if getattr(self, "_gap_detected", False):
+            self.risk_manager.update_positions(current_prices, gap=True)
+            logger.warning("Gap guard: new entries skipped this cycle")
+            return
         self.risk_manager.update_positions(current_prices)
 
         # Respect the risk manager's emergency and daily stop conditions.
@@ -949,7 +953,8 @@ class QuotexTradingBot:
                 side=side,
                 entry_price=signal.entry_price,
                 stop_loss=signal.stop_loss,
-                take_profit=signal.take_profit
+                take_profit=signal.take_profit,
+                strategy=signal.strategy.value
             )
 
             if position is not None:
@@ -972,6 +977,31 @@ class QuotexTradingBot:
         while self.running:
             try:
                 # Run analysis
+                now = self._paper_now()
+                last_scan = getattr(self, "_last_scan_at", None)
+                try:
+                    max_gap = float(
+                        self.config.get("paper_max_scan_gap_seconds", 300)
+                    )
+                except (TypeError, ValueError):
+                    max_gap = 300.0
+                if last_scan is None:
+                    self._gap_detected = True
+                    logger.info(
+                        "Gap guard: first scan after startup; positions that "
+                        "passed a stop or target will fill at those levels"
+                    )
+                elif (now - last_scan).total_seconds() > max_gap:
+                    self._gap_detected = True
+                    logger.warning(
+                        "Gap guard: %.0f seconds since the last scan; "
+                        "positions that passed a stop or target will fill "
+                        "at those levels",
+                        (now - last_scan).total_seconds(),
+                    )
+                else:
+                    self._gap_detected = False
+                self._last_scan_at = now
                 signals = await self.run_analysis()
                 self.signals.extend(signals)
                 self.signals = self.signals[-100:]
