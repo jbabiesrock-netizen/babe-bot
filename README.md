@@ -6,7 +6,8 @@ risk limits. **No real money is ever used.** Live trading is deliberately
 blocked in the code.
 
 - **Pairs:** BTC/USD, ETH/USD, SOL/USD, XRP/USD
-- **Data:** public 1-minute candles from Coinbase via `ccxt` (no account needed)
+- **Data:** public Coinbase candles via `ccxt` (no account needed). Signals come from
+  6-hour candles (swing mode); open positions are watched on 1-minute candles
 - **Costs:** simulated fees and slippage on every trade (see below)
 - **Dashboard:** http://127.0.0.1:8050
 
@@ -36,7 +37,7 @@ Each trade records which strategy opened it in `trade_history.csv`.
 | RSI_OVERSOLD / RSI_OVERBOUGHT | RSI beyond 30/70 with volume confirmation |
 | BOLLINGER_BREAKOUT | Close outside the Bollinger Bands on high volume |
 | MEAN_REVERSION | Price more than 2 standard deviations from its 20-candle mean |
-| SCALPING | Move of more than 0.5% over 3 candles on a volume spike |
+| SCALPING | Move of more than 0.5% over 3 candles on a volume spike. Off by default: it only makes sense on very short candles |
 
 Stop loss is 2x ATR and take profit is 3x ATR. Position size risks up to 2% of
 the balance but is capped at 10% of the balance per position.
@@ -70,6 +71,44 @@ skipped.
 
 Not simulated: partial fills, order-book depth, exchange outages, funding fees
 on futures, and taxes.
+
+## Swing mode (why candles are 6 hours)
+
+Coinbase's fees (0.5% maker, 0.9% taker at the Intro tier) cost roughly 1.4% to
+1.9% per round trip. Trades aiming for 0.3% on 1-minute candles lose before they
+start, so the bot now looks for bigger moves:
+
+| Setting | Shipped | Meaning |
+|---|---|---|
+| `timeframe` | 6h | Candle size for signals. Coinbase offers 1m, 5m, 15m, 30m, 1h, 2h, 6h and 1d (no 4h) |
+| `monitor_timeframe` | 1m | Candle size used to watch open positions, so stops react within minutes |
+| `stop_atr_multiplier` / `target_atr_multiplier` | 2 / 3 | Stop and target distance, in ATRs |
+| `min_reward_to_cost_ratio` | 2 | Skip trades whose target is under 2x the worst-case trading cost |
+| `paper_max_signal_age_seconds` | 300 | Only act within 5 minutes of a candle closing |
+| `paper_max_entry_deviation_fraction` | 0.003 | Skip if the price already moved more than 0.3% |
+
+A signal is acted on once. If it is stopped out, the bot waits for the next
+candle's signal rather than re-entering. The bot must be running when a candle
+closes (6-hour candles close at 00:00, 06:00, 12:00 and 18:00 UTC, which is
+4 am, 10 am, 4 pm and 10 pm Pacific in winter); if it is asleep then, that trade is skipped.
+
+## Backtesting
+
+`backtest.py` replays real Coinbase history through the bot's own strategies,
+fees and slippage. It enters at the next candle's open and assumes the stop hit
+first when one candle touched both levels. No account or keys are needed.
+
+```bash
+python backtest.py                             # the settings in config.json
+python backtest.py --timeframes 1h 6h 1d       # compare candle sizes
+python backtest.py --timeframes 6h --sweep     # try other stop and target sizes
+```
+
+Read the NET figure and the strategy and pair tables. Results from fewer than
+about 30 trades are noise, and a result is only interesting if it holds across
+pairs and candle sizes. History is cached in `backtest_data/`; add `--refresh`
+to download it again. A good backtest is a reason to paper trade a setup, never
+a promise.
 
 ## Starting a clean run
 

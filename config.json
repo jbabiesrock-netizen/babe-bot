@@ -5,7 +5,12 @@
         "SOL/USD",
         "XRP/USD"
     ],
-    "timeframe": "1m",
+    "timeframe": "6h",
+    "monitor_timeframe": "1m",
+    "stop_atr_multiplier": 2.0,
+    "target_atr_multiplier": 3.0,
+    "paper_max_signal_age_seconds": 300,
+    "paper_max_entry_deviation_fraction": 0.003,
     "risk_per_trade": 0.02,
     "paper_trading": true,
     "paper_fee_rate": 0.009,
@@ -13,7 +18,7 @@
     "paper_slippage_rate": 0.0003,
     "paper_allow_shorts": true,
     "min_confidence": 0.6,
-    "min_reward_to_cost_ratio": 0,
+    "min_reward_to_cost_ratio": 2.0,
     "initial_balance": 10000,
     "max_position_size": 0.1,
     "daily_loss_limit": 0.05,
@@ -45,7 +50,7 @@
             "lookback_period": 20
         },
         "scalping": {
-            "enabled": true,
+            "enabled": false,
             "min_profit": 0.5,
             "volume_multiplier": 2.0
         }
