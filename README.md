@@ -52,7 +52,8 @@ skipped.
 
 | Setting in `config.json` | Default | Meaning |
 |---|---|---|
-| `paper_fee_rate` | 0.001 | Fee per side, as a fraction of trade value (0.1%) |
+| `paper_fee_rate` | 0.009 | Taker fee per side, as a fraction of trade value. Applies to entries and stop losses |
+| `paper_maker_fee_rate` | 0.005 | Maker fee, applies to take-profit orders. If left out, it equals the taker fee |
 | `paper_slippage_rate` | 0.0003 | Market orders (entries, stop losses) fill this much worse |
 | `paper_allow_shorts` | true | Real spot accounts cannot sell what they do not own. Set false to take BUY signals only |
 | `min_confidence` | 0.6 | Skip weaker signals |
@@ -63,8 +64,9 @@ skipped.
   latest price, so a wick between two scans still triggers them. If one candle
   touched both levels, the stop is assumed to have come first.
 - `trade_history.csv` records Gross P&L, Fees and the net Profit / Loss.
-- Check your exchange's real fee tier and set `paper_fee_rate` to match.
-  Typical taker fees run from about 0.05% to 0.6% per side.
+- The shipped fee settings are Coinbase Advanced's "Intro" tier (0.50% maker,
+  0.90% taker). Check your own tier on Coinbase and update both fee settings if
+  it changes. Tiers fall as your 30-day trading volume grows.
 
 Not simulated: partial fills, order-book depth, exchange outages, funding fees
 on futures, and taxes.

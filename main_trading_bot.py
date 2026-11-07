@@ -156,10 +156,14 @@ class ZenitramBot:
 
         # Simulated trading costs (fractions of trade value).
         self.fee_rate = float(self.config.get("paper_fee_rate", 0.001))
+        self.maker_fee_rate = float(
+            self.config.get("paper_maker_fee_rate", self.fee_rate)
+        )
         self.slippage_rate = float(self.config.get("paper_slippage_rate", 0.0003))
 
         self.risk_manager = RiskManager(
             fee_rate=self.fee_rate,
+            maker_fee_rate=self.maker_fee_rate,
             slippage_rate=self.slippage_rate,
             initial_balance=self.config.get("initial_balance", 10000),
             max_risk_per_trade=self.risk_per_trade,
@@ -188,6 +192,7 @@ class ZenitramBot:
             "risk_per_trade": 0.02,  # 2% risk per trade
             "paper_trading": True,
             "paper_fee_rate": 0.001,
+            "paper_maker_fee_rate": 0.001,
             "paper_slippage_rate": 0.0003,
             "paper_allow_shorts": True,
             "min_confidence": 0.6,
@@ -607,7 +612,7 @@ class ZenitramBot:
 
 
     def round_trip_cost_fraction(self) -> float:
-        """Worst-case cost of one trade as a fraction of its value:
+        """Worst-case cost of one trade as a fraction of its value: taker
         fees both ways plus slippage on a market entry and a stop exit."""
         return 2 * self.fee_rate + 2 * self.slippage_rate
 

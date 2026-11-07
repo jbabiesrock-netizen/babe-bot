@@ -74,17 +74,24 @@ class RiskManager:
                  trade_history_file: str = "trade_history.csv",
                  risk_state_file: str = "risk_state.json",
                  fee_rate: float = 0.0,
-                 slippage_rate: float = 0.0):
+                 slippage_rate: float = 0.0,
+                 maker_fee_rate: Optional[float] = None):
         # Simulated trading costs, as a fraction of trade value (0.001 = 0.1%).
-        # fee_rate is charged on entry and exit. slippage_rate makes market
+        # fee_rate is the taker fee, charged on market orders (entries, stop
+        # losses). maker_fee_rate is charged on take-profit limit orders and
+        # defaults to fee_rate. slippage_rate makes market
         # orders (entries, stop losses, emergency closes) fill slightly worse
         # than the quoted price. Take-profit limit orders fill at their price.
+        if maker_fee_rate is None:
+            maker_fee_rate = fee_rate
         for name, value in (("fee_rate", fee_rate),
+                            ("maker_fee_rate", maker_fee_rate),
                             ("slippage_rate", slippage_rate)):
             if (isinstance(value, bool) or not np.isfinite(value)
                     or not 0 <= value < 0.05):
                 raise ValueError(f"{name} must be between 0 and 0.05")
         self.fee_rate = float(fee_rate)
+        self.maker_fee_rate = float(maker_fee_rate)
         self.slippage_rate = float(slippage_rate)
         self.current_balance = initial_balance
         self.initial_balance = initial_balance
@@ -674,7 +681,10 @@ class RiskManager:
             gross = (exit_price - position.entry_price) * position.size
         else:
             gross = (position.entry_price - exit_price) * position.size
-        exit_fee = position.size * exit_price * self.fee_rate
+        limit_exit = reason.startswith("Take profit")
+        exit_fee = position.size * exit_price * (
+            self.maker_fee_rate if limit_exit else self.fee_rate
+        )
         position.gross_pnl = gross
         position.fees = position.entry_fee + exit_fee
         position.realized_pnl = gross - position.fees
