@@ -36,19 +36,18 @@ def _price(value):
 
 
 def format_signal_alert(signal, venue="Kraken", market_mode="spot"):
-    """Readable signal notice; no confidence/probability claim."""
-    action = "BUY · consider opening a spot long" if signal.action == "BUY" else "SELL · exit or avoid a long"
-    lines = [
-        f"{action}",
-        f"Market: {signal.symbol} · {venue} · {market_mode.upper()} · {signal.timeframe}",
-        f"Entry reference: {_price(signal.entry_price)}",
-    ]
-    if signal.stop_loss is not None:
-        lines.extend([f"Stop reference: {_price(signal.stop_loss)}", f"Target reference: {_price(signal.take_profit)}"])
-    lines.extend([f"Rule: {signal.strategy}", f"Why: {signal.rationale}",
-                  f"Completed candle: {signal.timestamp.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
-                  "Signal only — no order was placed. Verify price, fees and market availability on your trading platform."])
-    return "\n".join(lines)
+    """Compact mobile notice; BUY/SELL meanings are explicit; no score claim."""
+    stamp = signal.timestamp
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+    if signal.action == "BUY":
+        return (f"🟢 BUY · {signal.symbol} · {signal.timeframe}\n"
+                f"Entry {_price(signal.entry_price)} | SL {_price(signal.stop_loss)} | TP {_price(signal.take_profit)}\n"
+                f"{signal.rationale}\n"
+                f"{venue} {market_mode.upper()} · {stamp.strftime('%d %b %H:%M UTC')} · signal only")
+    return (f"🔴 SELL · {signal.symbol} · {signal.timeframe}\n"
+            f"Exit / avoid a long — not a short entry.\n"
+            f"{signal.rationale}\n"
+            f"{venue} {market_mode.upper()} · {stamp.strftime('%d %b %H:%M UTC')} · signal only")
 
 
 def format_position_alert(side, symbol, entry, stop, target, strategy, confidence, reason):
@@ -126,7 +125,7 @@ def _main(argv):
             print("Put your chat id in .env as TELEGRAM_CHAT_ID=... first.")
             return 1
         try:
-            _call(token, "sendMessage", {"chat_id": chat_id, "text": "Test alert from your signal bot. No order was placed."})
+            _call(token, "sendMessage", {"chat_id": chat_id, "text": "Signal bot test · connected · signal only, no order placed."})
         except urllib.error.HTTPError as e:
             print("Telegram said no (HTTP %s): %s" % (e.code, _describe_http_error(e)))
             return 1

@@ -1,13 +1,12 @@
 # ZENITRAM — Kraken signal bot
 
-A **signal-only** crypto project that reads public Kraken candles, evaluates a single long-only trend/pullback setup, and can send readable Telegram alerts. It does not submit orders or use exchange credentials. The new runner is separate from the legacy paper-position simulator and dashboard.
+A **signal-only** crypto project that reads public Kraken candles, evaluates a single long-only trend/pullback setup, and can send compact Telegram alerts. It does not submit orders or use exchange credentials.
 
 - Markets: BTC/USD, ETH/USD, SOL/USD, XRP/USD
-- Venue/data: Kraken public OHLCV through `ccxt`
-- Signal timeframe: 6 hours (one decision per completed candle; faster is not automatically better)
-- Direction: `BUY` means consider opening a long; `SELL` means exit/avoid a long. **No short-entry signals.**
-- Separate `spot` and `margin` configuration modes; spot is enabled, margin is deliberately disabled by default. Enabling margin mode does not enable margin orders, leverage, or shorting.
-- Telegram delivery is independent from any paper-position simulator.
+- Data: Kraken public OHLCV through `ccxt`
+- Signal timeframe: 6 hours; decisions use completed candles only
+- `BUY`: consider opening a spot long. `SELL`: exit or avoid a long. Short-entry alerts are disabled.
+- Spot and margin are separate configuration modes. Spot is enabled; margin remains disabled pending separate review.
 
 ## Run the signal feed
 
@@ -20,47 +19,38 @@ python notifier.py test
 python signal_bot.py
 ```
 
-Only public candles are requested. Never put exchange API keys in `.env` for this runner. `python dashboard.py` and `python main_trading_bot.py` are the older paper-execution application; do not run them alongside `signal_bot.py` unless you intentionally want both applications.
+This runner reads public prices only. It never submits orders. Keep your Kraken API keys out of `.env` for this runner. The older `dashboard.py` and `main_trading_bot.py` remain separate applications with a paper-position simulator; use `signal_bot.py` for the new signal-only path.
 
-## Signal rule
+## 6-hour Kraken setup
 
-The first setup is one explicit trend-following pullback rule on completed 6-hour candles:
+The initial rule is intentionally narrow and explainable—not a claim that the parameters are profitable:
 
-1. Bullish trend: close above EMA 200 and EMA 50 above EMA 200.
-2. A candle in the recent pullback window tests the EMA 20 area; the latest completed candle closes back above EMA 20 after the prior close was at/below it.
-3. RSI(14) is above 50 and below 70 for a BUY setup.
-4. Initial stop is 1.5 ATR below the reference entry and target is 3 ATR above it (2R before costs).
-5. Skip BUY when configured reward-to-cost is below 2. The cost estimate uses the configured Kraken fee and slippage assumptions.
-6. A separate `EXIT_LONG` event is reported as `SELL · exit or avoid a long` when the close is below EMA 20 and RSI is below 45. It is never a short entry.
+1. Trend: completed candle closes above EMA200 and EMA50 is above EMA200.
+2. Pullback: within the recent three candles, a wick tests a 1% zone around EMA20; the latest completed candle closes back above EMA20 after the preceding close was at/below its EMA20.
+3. Confirmation: RSI(14) is above 50 and below 70.
+4. Reference stop: 1.5 ATR below the signal close. Reference target: 3 ATR above it (2R before costs).
+5. Cost filter: skip BUY when estimated reward is less than 2x estimated worst-case round-trip costs.
+6. Exit/avoid: alert `SELL` when the close is below EMA20 and RSI(14) is below 45. It never means opening a short.
 
-These are experimental rules, not a claim of predictive accuracy. A skipped setup may reflect insufficient history, a condition not met, or the cost filter. “Confidence” has been removed from the new signal format: the rule does not estimate a calibrated probability.
+Kraken-specific starting assumptions in `config.json` use the published spot base-tier example (0.40% maker / 0.80% taker) and a configurable 0.05% slippage estimate. The round-trip rejection filter uses taker fees on both sides plus estimated slippage on both fills: about 1.7% at those assumptions. Your actual tier, order type, pair, spread, and execution can differ. Confirm current fees on Kraken’s official [fee schedule](https://www.kraken.com/pro/fees) and set your own assumptions before interpreting a backtest. The configuration is a cautious starting hypothesis, not a result of parameter optimization.
 
-## Spot, margin, and costs
+A historical backtest can help compare the rule with your data, but do not optimize repeatedly on the same history and mistake that for validation. Prefer an untouched later period and forward paper observation. Results can vary by pair and market regime.
 
-`config.json` selects one `market_mode`. Spot is enabled. Margin is kept as a separate, disabled mode while you review Kraken’s margin instrument availability, collateral, liquidation mechanics, and costs. This version has no order-placement adapter and no short signals in either mode. A SELL alert is an exit/avoid-long notice.
-
-The config uses editable baseline fee/slippage assumptions; Kraken fees depend on your tier, pair, order type, and market conditions. Confirm your own current Kraken schedule and set `paper_fee_rate`, `paper_maker_fee_rate`, and `paper_slippage_rate` accordingly before interpreting cost filters or backtests. The code only estimates costs—it does not guarantee fills or model spread, depth, liquidation, funding, taxes, or outages.
-
-## Historical test and tracking
+## Backtest and pair-by-pair report
 
 ```bash
 python signal_backtest.py --days 720
 ```
 
-The report includes closed-trade count, win rate, average R multiple, maximum drawdown, net P&L, and percentage rejected by the cost filter. It replays public Kraken history and is a simulation, not a forecast. A small sample is unreliable; compare multiple pairs and use a later untouched date range for out-of-sample checking. Validate assumptions, test forward in paper mode, and do not treat a good backtest as a promise.
+The report prints overall and per-pair trades, win rate, average R multiple, max drawdown, net P&L, and percentage rejected by the cost/entry checks. Kraken history is used; only public data is needed. The cost-reject percentage is calculated for otherwise-qualified BUY setups, while entry rejects include invalid next-open fills. Fewer than roughly 30 completed trades is a very small sample. Historical simulation is not a forecast.
 
-The signal runner does not open positions. The previous paper simulator remains separate and can be improved as a distinct feature; signal alerts do not depend on paper trades being accepted. No live order path is implemented here.
+## Telegram format
 
-## Configuration and logs
+A BUY alert is intentionally short: action/pair/timeframe, entry/stop/target references, short rationale, venue/time, and “signal only.” SELL explicitly says “Exit / avoid a long — not a short entry.” No confidence score is shown because this rule does not estimate a calibrated probability. Alerts are generated once per symbol per completed candle while the process runs.
 
-- `timeframe`: signal interval; default `6h`.
-- `market_mode`: `spot` or `margin`; margin disabled by default.
-- `short_entries_enabled`: must remain `false` for this signal runner.
-- `stop_atr_multiplier`, `target_atr_multiplier`, pullback/RSI values: explicit rule parameters.
-- Fees and slippage: editable to match your own Kraken account and destination execution venue.
-- Telegram secrets: `.env` only; `.env` is ignored by git.
+## Spot and margin
 
-Logs are plain-language: each market reports either “no setup,” a signal with its reason and reference levels, or a data issue. Signals are deduplicated by symbol and completed candle while the process runs.
+`market_mode` selects a distinct mode. Spot is enabled and long-only. Margin mode is disabled by default; enabling a config flag would not add margin orders, leverage, shorting, or liquidation modeling. Any future margin support should get its own instrument mapping, cost model, risk limits, and explicit tests. Neither mode submits orders in this project.
 
 ## Tests
 
@@ -68,4 +58,4 @@ Logs are plain-language: each market reports either “no setup,” a signal wit
 pytest
 ```
 
-Educational software. Signals are not financial advice or a guarantee of results. Verify every alert independently before taking any action.
+Educational software. Signals are not financial advice or a guarantee of results. Check each alert, its timestamp, and your own execution costs independently.
