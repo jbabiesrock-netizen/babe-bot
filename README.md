@@ -1,134 +1,66 @@
-# ZENITRAM 2.0
+# ZENITRAM — Kraken signal bot
 
-A paper-trading crypto bot with a live web dashboard. It watches real market
-prices, generates signals from six simple strategies, and simulates trades with
-risk limits. **No real money is ever used.** Live trading is deliberately
-blocked in the code.
+A **signal-only** crypto project that reads public Kraken candles, evaluates a single long-only trend/pullback setup, and can send readable Telegram alerts. It does not submit orders or use exchange credentials. The new runner is separate from the legacy paper-position simulator and dashboard.
 
-- **Pairs:** BTC/USD, ETH/USD, SOL/USD, XRP/USD
-- **Data:** public Coinbase candles via `ccxt` (no account needed). Signals come from
-  6-hour candles (swing mode); open positions are watched on 1-minute candles
-- **Costs:** simulated fees and slippage on every trade (see below)
-- **Dashboard:** http://127.0.0.1:8050
+- Markets: BTC/USD, ETH/USD, SOL/USD, XRP/USD
+- Venue/data: Kraken public OHLCV through `ccxt`
+- Signal timeframe: 6 hours (one decision per completed candle; faster is not automatically better)
+- Direction: `BUY` means consider opening a long; `SELL` means exit/avoid a long. **No short-entry signals.**
+- Separate `spot` and `margin` configuration modes; spot is enabled, margin is deliberately disabled by default. Enabling margin mode does not enable margin orders, leverage, or shorting.
+- Telegram delivery is independent from any paper-position simulator.
 
-## Run it
+## Run the signal feed
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt     # TA-Lib needs the C library: brew install ta-lib
-cp .env.example .env                # keep PAPER_TRADING=true
-caffeinate -i python dashboard.py   # keeps the Mac awake while it runs
+pip install -r requirements.txt     # TA-Lib may require its C library
+cp .env.example .env
+# Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to .env if you want alerts
+python notifier.py test
+python signal_bot.py
 ```
 
-Run **only** `python dashboard.py`. It starts the bot and the dashboard together;
-also running `main_trading_bot.py` would start a duplicate bot.
+Only public candles are requested. Never put exchange API keys in `.env` for this runner. `python dashboard.py` and `python main_trading_bot.py` are the older paper-execution application; do not run them alongside `signal_bot.py` unless you intentionally want both applications.
 
-Keep the Mac plugged in with the lid open. If the bot stops scanning for more
-than `paper_max_scan_gap_seconds` (default 300), the gap guard skips new entries
-for that cycle and fills any stop or target that was passed at the planned level.
+## Signal rule
 
-## Strategies
+The first setup is one explicit trend-following pullback rule on completed 6-hour candles:
 
-Each trade records which strategy opened it in `trade_history.csv`.
+1. Bullish trend: close above EMA 200 and EMA 50 above EMA 200.
+2. A candle in the recent pullback window tests the EMA 20 area; the latest completed candle closes back above EMA 20 after the prior close was at/below it.
+3. RSI(14) is above 50 and below 70 for a BUY setup.
+4. Initial stop is 1.5 ATR below the reference entry and target is 3 ATR above it (2R before costs).
+5. Skip BUY when configured reward-to-cost is below 2. The cost estimate uses the configured Kraken fee and slippage assumptions.
+6. A separate `EXIT_LONG` event is reported as `SELL · exit or avoid a long` when the close is below EMA 20 and RSI is below 45. It is never a short entry.
 
-| Strategy | Idea |
-|---|---|
-| MA_CROSSOVER | EMA 9/21 and EMA 50/200 crossovers |
-| RSI_OVERSOLD / RSI_OVERBOUGHT | RSI beyond 30/70 with volume confirmation |
-| BOLLINGER_BREAKOUT | Close outside the Bollinger Bands on high volume |
-| MEAN_REVERSION | Price more than 2 standard deviations from its 20-candle mean |
-| SCALPING | Move of more than 0.5% over 3 candles on a volume spike. Off by default: it only makes sense on very short candles |
+These are experimental rules, not a claim of predictive accuracy. A skipped setup may reflect insufficient history, a condition not met, or the cost filter. “Confidence” has been removed from the new signal format: the rule does not estimate a calibrated probability.
 
-Stop loss is 2x ATR and take profit is 3x ATR. Position size risks up to 2% of
-the balance but is capped at 10% of the balance per position.
+## Spot, margin, and costs
 
-**Confidence** (0.55 to 0.90) reflects how strong each signal is: how far RSI or
-the z-score went past its threshold, how big the volume spike was, whether an EMA
-cross agrees with the bigger trend. If several strategies agree on the same pair
-and direction, they merge into one signal with a +0.05 bonus. Equally confident
-opposite signals cancel out. Signals below `min_confidence` (default 0.6) are
-skipped.
+`config.json` selects one `market_mode`. Spot is enabled. Margin is kept as a separate, disabled mode while you review Kraken’s margin instrument availability, collateral, liquidation mechanics, and costs. This version has no order-placement adapter and no short signals in either mode. A SELL alert is an exit/avoid-long notice.
 
-## How trades are simulated
+The config uses editable baseline fee/slippage assumptions; Kraken fees depend on your tier, pair, order type, and market conditions. Confirm your own current Kraken schedule and set `paper_fee_rate`, `paper_maker_fee_rate`, and `paper_slippage_rate` accordingly before interpreting cost filters or backtests. The code only estimates costs—it does not guarantee fills or model spread, depth, liquidation, funding, taxes, or outages.
 
-| Setting in `config.json` | Default | Meaning |
-|---|---|---|
-| `paper_fee_rate` | 0.009 | Taker fee per side, as a fraction of trade value. Applies to entries and stop losses |
-| `paper_maker_fee_rate` | 0.005 | Maker fee, applies to take-profit orders. If left out, it equals the taker fee |
-| `paper_slippage_rate` | 0.0003 | Market orders (entries, stop losses) fill this much worse |
-| `paper_allow_shorts` | true | Real spot accounts cannot sell what they do not own. Set false to take BUY signals only |
-| `min_confidence` | 0.6 | Skip weaker signals |
-| `min_reward_to_cost_ratio` | 0 (off) | Skip trades whose target is less than this many times the round-trip cost |
-
-- Take-profit orders fill at their price. Stop losses and entries slip.
-- Stops and targets are checked against each candle's high and low, not only the
-  latest price, so a wick between two scans still triggers them. If one candle
-  touched both levels, the stop is assumed to have come first.
-- `trade_history.csv` records Gross P&L, Fees and the net Profit / Loss.
-- The shipped fee settings are Coinbase Advanced's "Intro" tier (0.50% maker,
-  0.90% taker). Check your own tier on Coinbase and update both fee settings if
-  it changes. Tiers fall as your 30-day trading volume grows.
-
-Not simulated: partial fills, order-book depth, exchange outages, funding fees
-on futures, and taxes.
-
-## Swing mode (why candles are 6 hours)
-
-Coinbase's fees (0.5% maker, 0.9% taker at the Intro tier) cost roughly 1.4% to
-1.9% per round trip. Trades aiming for 0.3% on 1-minute candles lose before they
-start, so the bot now looks for bigger moves:
-
-| Setting | Shipped | Meaning |
-|---|---|---|
-| `timeframe` | 6h | Candle size for signals. Coinbase offers 1m, 5m, 15m, 30m, 1h, 2h, 6h and 1d (no 4h) |
-| `monitor_timeframe` | 1m | Candle size used to watch open positions, so stops react within minutes |
-| `stop_atr_multiplier` / `target_atr_multiplier` | 2 / 3 | Stop and target distance, in ATRs |
-| `min_reward_to_cost_ratio` | 2 | Skip trades whose target is under 2x the worst-case trading cost |
-| `paper_max_signal_age_seconds` | 300 | Only act within 5 minutes of a candle closing |
-| `paper_max_entry_deviation_fraction` | 0.003 | Skip if the price already moved more than 0.3% |
-
-A signal is acted on once. If it is stopped out, the bot waits for the next
-candle's signal rather than re-entering. The bot must be running when a candle
-closes (6-hour candles close at 00:00, 06:00, 12:00 and 18:00 UTC, which is
-4 am, 10 am, 4 pm and 10 pm Pacific in winter); if it is asleep then, that trade is skipped.
-
-## Backtesting
-
-`backtest.py` replays real Coinbase history through the bot's own strategies,
-fees and slippage. It enters at the next candle's open and assumes the stop hit
-first when one candle touched both levels. No account or keys are needed.
+## Historical test and tracking
 
 ```bash
-python backtest.py                             # the settings in config.json
-python backtest.py --timeframes 1h 6h 1d       # compare candle sizes
-python backtest.py --timeframes 6h --sweep     # try other stop and target sizes
+python signal_backtest.py --days 720
 ```
 
-Read the NET figure and the strategy and pair tables. Results from fewer than
-about 30 trades are noise, and a result is only interesting if it holds across
-pairs and candle sizes. History is cached in `backtest_data/`; add `--refresh`
-to download it again. A good backtest is a reason to paper trade a setup, never
-a promise.
+The report includes closed-trade count, win rate, average R multiple, maximum drawdown, net P&L, and percentage rejected by the cost filter. It replays public Kraken history and is a simulation, not a forecast. A small sample is unreliable; compare multiple pairs and use a later untouched date range for out-of-sample checking. Validate assumptions, test forward in paper mode, and do not treat a good backtest as a promise.
 
-## Starting a clean run
+The signal runner does not open positions. The previous paper simulator remains separate and can be improved as a distinct feature; signal alerts do not depend on paper trades being accepted. No live order path is implemented here.
 
-Costs change what every trade earns, so old results are not comparable. With the
-bot stopped, run `python archive_run.py` once. It moves `trade_history.csv` and
-`risk_state.json` into `archive/` (nothing is deleted) and the next start begins
-a fresh $10,000 run. A trade journal in an older format is archived
-automatically.
+## Configuration and logs
 
-## Risk limits (`config.json`)
+- `timeframe`: signal interval; default `6h`.
+- `market_mode`: `spot` or `margin`; margin disabled by default.
+- `short_entries_enabled`: must remain `false` for this signal runner.
+- `stop_atr_multiplier`, `target_atr_multiplier`, pullback/RSI values: explicit rule parameters.
+- Fees and slippage: editable to match your own Kraken account and destination execution venue.
+- Telegram secrets: `.env` only; `.env` is ignored by git.
 
-- Max 3 open positions, one per pair
-- Max 10 new trades per rolling hour
-- 5% daily loss limit
-- Emergency stop at 20% drawdown
-
-## Secrets
-
-Put anything sensitive in `.env` (ignored by git). `.env` overrides `config.json`.
-Anything unclear defaults to paper mode.
+Logs are plain-language: each market reports either “no setup,” a signal with its reason and reference levels, or a data issue. Signals are deduplicated by symbol and completed candle while the process runs.
 
 ## Tests
 
@@ -136,7 +68,4 @@ Anything unclear defaults to paper mode.
 pytest
 ```
 
-## Disclaimer
-
-Educational project. Paper trading is kinder than real trading: it cannot model
-every real-world cost or failure. Nothing here is financial advice.
+Educational software. Signals are not financial advice or a guarantee of results. Verify every alert independently before taking any action.
