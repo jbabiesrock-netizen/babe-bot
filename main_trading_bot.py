@@ -1,5 +1,6 @@
 import os
 from dotenv import load_dotenv
+from notifier import send_alert, format_position_alert
 
 load_dotenv()
 
@@ -1148,6 +1149,15 @@ class ZenitramBot:
 
             if position is not None:
                 self._last_entry_signal[signal.symbol] = signal_time
+                try:
+                    send_alert(format_position_alert(
+                        side, signal.symbol, position.entry_price,
+                        position.stop_loss, position.take_profit,
+                        signal.strategy.value, signal.confidence,
+                        signal.reasoning,
+                    ))
+                except Exception:
+                    logger.warning("Could not send Telegram alert")
                 logger.info(
                     "PAPER POSITION OPENED: %s %s at %.6f | "
                     "Size: %.8f | SL: %.6f | TP: %.6f",
