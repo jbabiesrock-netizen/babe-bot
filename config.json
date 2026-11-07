@@ -8,7 +8,7 @@
   "market_mode": "spot",
   "market_modes": {
     "spot": {"enabled": true, "description": "Long-only spot signals; SELL means exit or avoid a long."},
-    "margin": {"enabled": false, "description": "Separate mode; enable only after separately reviewing Kraken margin rules and costs."}
+    "margin": {"enabled": false, "description": "Separate mode; disabled pending review of margin terms and risks."}
   },
   "short_entries_enabled": false,
   "stop_atr_multiplier": 1.5,
@@ -23,7 +23,7 @@
   "paper_fee_rate": 0.008,
   "paper_maker_fee_rate": 0.004,
   "paper_slippage_rate": 0.0005,
-  "paper_simulation": {"enabled": false, "description": "Signals are not orders. No exchange order API is used."},
+  "paper_simulation": {"enabled": false},
   "paper_trading": true,
   "paper_allow_shorts": false,
   "risk_per_trade": 0.02,
