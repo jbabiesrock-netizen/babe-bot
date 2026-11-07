@@ -13,7 +13,9 @@ from signal_engine import generate_signal, round_trip_cost_fraction
 
 def fetch_history(exchange, symbol, timeframe, days):
     step = int(timeframe_to_timedelta(timeframe).total_seconds() * 1000)
-    end, since, rows = exchange.milliseconds(), exchange.milliseconds() - days * 86_400_000, {}
+    end = exchange.milliseconds()
+    since = end - days * 86_400_000
+    rows = {}
     while since < end:
         batch = exchange.fetch_ohlcv(symbol, timeframe, since=since, limit=720)
         if not batch:
@@ -41,22 +43,31 @@ def simulate(df, symbol, timeframe, config):
         diagnostics = []
         signal = generate_signal(df.iloc[:i + 1], symbol, timeframe, config, diagnostics)
         if diagnostics:
-            candidates += len(diagnostics); rejected += len(diagnostics); i += 1; continue
+            candidates += len(diagnostics)
+            rejected += len(diagnostics)
+            i += 1
+            continue
         if signal is None or signal.action != "BUY":
-            i += 1; continue
+            i += 1
+            continue
         candidates += 1
         entry = float(df.open.iloc[i + 1])
-        risk_distance, reward_distance = signal.entry_price - signal.stop_loss, signal.take_profit - signal.entry_price
+        risk_distance = signal.entry_price - signal.stop_loss
+        reward_distance = signal.take_profit - signal.entry_price
         stop, target = entry - risk_distance, entry + reward_distance
         entry_fill = entry * (1 + slip)
         if entry <= 0 or stop <= 0 or not stop < entry_fill < target:
-            rejected += 1; i += 1; continue
+            rejected += 1
+            i += 1
+            continue
         exit_i, exit_fill, reason = len(df) - 1, float(df.close.iloc[-1]), "End of data"
         for j in range(i + 1, len(df)):
             if df.low.iloc[j] <= stop:
-                exit_i, exit_fill, reason = j, stop * (1 - slip), "Stop"; break
+                exit_i, exit_fill, reason = j, stop * (1 - slip), "Stop"
+                break
             if df.high.iloc[j] >= target:
-                exit_i, exit_fill, reason = j, target, "Target"; break
+                exit_i, exit_fill, reason = j, target, "Target"
+                break
         risk_per_unit = entry_fill - stop
         size = min(float(config.get("initial_balance", 10000)) * float(config.get("risk_per_trade", .02)) / risk_per_unit,
                    float(config.get("initial_balance", 10000)) * float(config.get("max_position_size", .1)) / entry_fill)
@@ -104,14 +115,24 @@ def main():
     ex = ccxt.kraken({"enableRateLimit": True})
     trades, counts = [], {}
     try:
+        ex.load_markets()
+        supported = getattr(ex, "timeframes", {}) or {}
+        if cfg["timeframe"] not in supported:
+            raise ValueError(f"Kraken does not support {cfg['timeframe']!r} candles. Supported: {', '.join(supported)}")
         for symbol in cfg["symbols"]:
+            if symbol not in ex.markets:
+                print(f"Skipping {symbol}: not found in Kraken's ccxt market symbols")
+                counts[symbol] = {"candidates": 0, "rejected": 0}
+                continue
             print(f"Loading Kraken {symbol} {cfg['timeframe']} candles...")
             frame = fetch_history(ex, symbol, cfg["timeframe"], args.days)
             market_trades, attempted, rejected = simulate(frame, symbol, cfg["timeframe"], cfg)
             trades.extend(market_trades)
             counts[symbol] = {"candidates": attempted, "rejected": rejected}
     finally:
-        ex.close()
+        close = getattr(ex, "close", None)
+        if close:
+            close()
     stats = summarize(trades)
     attempted = sum(row["candidates"] for row in counts.values())
     rejected = sum(row["rejected"] for row in counts.values())

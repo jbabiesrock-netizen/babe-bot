@@ -1,7 +1,7 @@
 {
-  "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"],
+  "symbols": ["BTC/USD", "ETH/USD", "XRP/USD", "SOL/USD"],
   "exchange_id": "kraken",
-  "timeframe": "6h",
+  "timeframe": "4h",
   "monitor_timeframe": "1m",
   "scan_interval_seconds": 60,
   "history_candles": 400,

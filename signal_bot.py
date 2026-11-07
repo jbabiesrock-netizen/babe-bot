@@ -3,7 +3,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import time
 from typing import Dict
 
@@ -13,7 +12,7 @@ from dotenv import load_dotenv
 
 from candlestick_patterns import get_completed_candles, timeframe_to_timedelta
 from notifier import format_signal_alert, send_alert
-from signal_engine import Signal, generate_signal
+from signal_engine import generate_signal
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -24,12 +23,11 @@ class SignalBot:
     def __init__(self, config_path="config.json", exchange=None):
         with open(config_path, encoding="utf-8") as f:
             self.config = json.load(f)
-        self.timeframe = self.config.get("timeframe", "6h")
+        self.timeframe = self.config.get("timeframe", "4h")
         timeframe_to_timedelta(self.timeframe)
         self.symbols = self.config["symbols"]
         self.exchange = exchange or self._make_exchange()
         self.last_alerted: Dict[str, pd.Timestamp] = {}
-        self.counters = {"signals_considered": 0, "cost_filter_rejected": 0}
         mode = self.config.get("market_mode", "spot").lower()
         modes = self.config.get("market_modes", {})
         if mode not in ("spot", "margin") or not modes.get(mode, {}).get("enabled", False):
@@ -37,19 +35,30 @@ class SignalBot:
         if self.config.get("short_entries_enabled", False):
             raise ValueError("Short entries are intentionally disabled in this signal bot")
         self.market_mode = mode
-        log.info("Starting Kraken %s signal feed | %s candles | %d markets | no order API", mode, self.timeframe, len(self.symbols))
+        supported = getattr(self.exchange, "timeframes", None)
+        if isinstance(supported, dict) and self.timeframe not in supported:
+            raise ValueError(
+                f"Kraken does not provide {self.timeframe!r} candles through ccxt. "
+                f"Choose a native timeframe: {', '.join(supported)}"
+            )
+        log.info("Starting Kraken %s signal feed | %s candles | %d markets | no order API",
+                 mode, self.timeframe, len(self.symbols))
 
     def _make_exchange(self):
-        exchange_id = self.config.get("exchange_id", "kraken")
-        if exchange_id != "kraken":
+        if self.config.get("exchange_id", "kraken") != "kraken":
             raise ValueError("This signal runner is configured for Kraken public market data only")
-        return ccxt.kraken({"enableRateLimit": True})
+        exchange = ccxt.kraken({"enableRateLimit": True})
+        exchange.load_markets()
+        return exchange
 
     async def fetch(self, symbol):
         try:
+            if symbol not in self.exchange.markets:
+                log.warning("%s: pair is not listed by Kraken under this ccxt symbol; check Kraken's market list", symbol)
+                return None
+            limit = min(720, max(220, int(self.config.get("history_candles", 400))))
             rows = await asyncio.to_thread(
-                self.exchange.fetch_ohlcv, symbol, self.timeframe,
-                None, int(self.config.get("history_candles", 400)),
+                self.exchange.fetch_ohlcv, symbol, self.timeframe, None, limit
             )
             if not rows:
                 log.warning("%s: Kraken returned no candles", symbol)
@@ -58,7 +67,7 @@ class SignalBot:
             df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
             return df.set_index("timestamp")
         except Exception as exc:
-            log.warning("%s: market data unavailable (%s)", symbol, type(exc).__name__)
+            log.warning("%s: Kraken data unavailable (%s): %s", symbol, type(exc).__name__, exc)
             return None
 
     async def scan_symbol(self, symbol):
@@ -67,18 +76,15 @@ class SignalBot:
             return
         closed = get_completed_candles(raw, self.timeframe, now=pd.Timestamp.now(tz="UTC"))
         if closed.empty:
-            log.info("%s: waiting for the first completed %s candle", symbol, self.timeframe)
+            log.info("%s: waiting for completed %s candles", symbol, self.timeframe)
             return
         signal = generate_signal(closed, symbol, self.timeframe, self.config)
         if signal is None:
             log.info("%s | no setup | last close %s", symbol, f"{closed.close.iloc[-1]:,.6g}")
             return
-        self.counters["signals_considered"] += 1
-        # Cost rejection is done inside engine; a candidate rejected there is
-        # not returned. Backtesting reports the full rejection percentage.
         previous = self.last_alerted.get(symbol)
         if previous is not None and signal.timestamp <= previous:
-            log.info("%s | same candle already reported", symbol)
+            log.info("%s | same completed candle already reported", symbol)
             return
         self.last_alerted[symbol] = signal.timestamp
         message = format_signal_alert(signal, venue="Kraken", market_mode=self.market_mode)
@@ -96,8 +102,7 @@ class SignalBot:
                 for symbol in self.symbols:
                     await self.scan_symbol(symbol)
                     await asyncio.sleep(0.25)
-                elapsed = time.monotonic() - started
-                await asyncio.sleep(max(1, interval - elapsed))
+                await asyncio.sleep(max(1, interval - (time.monotonic() - started)))
         finally:
             close = getattr(self.exchange, "close", None)
             if close:
