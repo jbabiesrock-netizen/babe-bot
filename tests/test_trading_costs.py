@@ -145,6 +145,50 @@ def test_fee_fields_survive_a_restart(manager, tmp_path):
     assert restored.signal_price == 100
 
 
+# ---------------------------------------------------------------- maker vs taker
+
+def make_split_fee_manager(tmp_path):
+    return RiskManager(
+        initial_balance=10000,
+        trade_history_file=str(tmp_path / "trade_history.csv"),
+        risk_state_file=str(tmp_path / "risk_state.json"),
+        fee_rate=0.009,
+        maker_fee_rate=0.005,
+    )
+
+
+def test_take_profit_pays_the_maker_fee_and_entry_the_taker_fee(tmp_path):
+    manager = make_split_fee_manager(tmp_path)
+    position = open_buy(manager)
+    manager.close_position(position, 110, "Take profit hit")
+
+    expected = position.size * position.entry_price * 0.009 + position.size * 110 * 0.005
+    assert position.fees == pytest.approx(expected)
+
+
+def test_stop_loss_pays_the_taker_fee_on_both_sides(tmp_path):
+    manager = make_split_fee_manager(tmp_path)
+    position = open_buy(manager)
+    manager.close_position(position, 95, "Stop loss hit")
+
+    expected = position.size * (position.entry_price + 95) * 0.009
+    assert position.fees == pytest.approx(expected)
+
+
+def test_maker_fee_defaults_to_the_taker_fee(manager):
+    assert manager.maker_fee_rate == manager.fee_rate
+
+
+def test_invalid_maker_fee_is_rejected(tmp_path):
+    with pytest.raises(ValueError):
+        RiskManager(
+            initial_balance=10000,
+            trade_history_file=str(tmp_path / "t.csv"),
+            risk_state_file=str(tmp_path / "s.json"),
+            maker_fee_rate=0.5,
+        )
+
+
 # ---------------------------------------------------------------- wick-aware exits
 
 def test_wick_through_the_stop_between_scans_closes_the_trade(manager):
@@ -295,6 +339,9 @@ def bot(tmp_path, monkeypatch):
     monkeypatch.setattr(main_trading_bot, "RiskManager", isolated)
     instance = ZenitramBot()
     instance.config["paper_trading"] = True
+    # Pin costs so these tests do not depend on the repo's config.json.
+    instance.fee_rate = 0.001
+    instance.slippage_rate = 0.0003
     return instance
 
 
@@ -420,5 +467,17 @@ def test_cost_filter_is_off_by_default(bot):
 
 
 def test_bot_passes_configured_costs_to_the_risk_manager(bot):
-    assert bot.risk_manager.fee_rate == pytest.approx(0.001)
-    assert bot.risk_manager.slippage_rate == pytest.approx(0.0003)
+    assert bot.risk_manager.fee_rate == pytest.approx(bot.config["paper_fee_rate"])
+    assert bot.risk_manager.maker_fee_rate == pytest.approx(
+        bot.config["paper_maker_fee_rate"]
+    )
+    assert bot.risk_manager.slippage_rate == pytest.approx(
+        bot.config["paper_slippage_rate"]
+    )
+
+
+def test_shipped_config_uses_coinbase_intro_tier_fees():
+    import json
+    config = json.load(open(os.path.join(os.path.dirname(__file__), "..", "config.json")))
+    assert config["paper_fee_rate"] == 0.009
+    assert config["paper_maker_fee_rate"] == 0.005
