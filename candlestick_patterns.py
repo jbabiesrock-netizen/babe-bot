@@ -92,6 +92,17 @@ def detect_dragonfly_doji(
     )
 
 
+def timeframe_to_timedelta(timeframe: str) -> pd.Timedelta:
+    """Convert a timeframe such as '1m', '6h' or '1d' to a Timedelta."""
+    import re
+
+    match = re.fullmatch(r"(\d+)(m|h|d)", str(timeframe))
+    if not match or int(match.group(1)) <= 0:
+        raise ValueError(f"Unsupported candle timeframe: {timeframe}")
+    unit_map = {"m": "minutes", "h": "hours", "d": "days"}
+    return pd.Timedelta(**{unit_map[match.group(2)]: int(match.group(1))})
+
+
 def get_completed_candles(
     df: pd.DataFrame,
     timeframe: str,

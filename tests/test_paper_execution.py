@@ -38,6 +38,16 @@ def bot(tmp_path, monkeypatch):
 
     instance = ZenitramBot()
     instance.config["paper_trading"] = True
+    # Pin the 1-minute behaviour these tests were written for, so they do not
+    # depend on whatever is in the repo's config.json.
+    instance.timeframe = instance.monitor_timeframe = "1m"
+    instance.config.update(
+        timeframe="1m",
+        monitor_timeframe="1m",
+        paper_max_signal_age_seconds=180,
+        paper_max_entry_deviation_fraction=0.005,
+        min_reward_to_cost_ratio=0,
+    )
     assert instance.risk_manager.risk_state_file == str(
         tmp_path / "risk_state.json"
     )

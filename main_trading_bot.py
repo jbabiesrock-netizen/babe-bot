@@ -22,7 +22,11 @@ import asyncio
 from dataclasses import dataclass
 from enum import Enum
 from risk_management import RiskManager
-from candlestick_patterns import detect_dragonfly_doji, get_completed_candles
+from candlestick_patterns import (
+    detect_dragonfly_doji,
+    get_completed_candles,
+    timeframe_to_timedelta,
+)
 
 # Configure logging
 logging.basicConfig(
@@ -137,14 +141,38 @@ class ZenitramBot:
         self.config = self.load_config(config_path)
         self.symbols = self.config["symbols"]
         self.timeframe = self.config["timeframe"]
+        # Signals come from self.timeframe candles. Open positions are watched
+        # on finer candles so stops and targets react within minutes.
+        self.monitor_timeframe = self.config.get("monitor_timeframe", self.timeframe)
+        timeframe_to_timedelta(self.timeframe)          # fail early if invalid
+        timeframe_to_timedelta(self.monitor_timeframe)
+        self.stop_atr_multiplier = float(self.config.get("stop_atr_multiplier", 2.0))
+        self.target_atr_multiplier = float(self.config.get("target_atr_multiplier", 3.0))
+        if not (np.isfinite(self.stop_atr_multiplier) and self.stop_atr_multiplier > 0
+                and np.isfinite(self.target_atr_multiplier) and self.target_atr_multiplier > 0):
+            raise ValueError("ATR multipliers must be positive numbers")
         self.risk_per_trade = self.config["risk_per_trade"]
         self.running = False
 
         # Public market data only (paper trading)
         self.exchange = self.initialize_exchange()
 
+        # Catch candle sizes the exchange cannot serve (Coinbase has no 4h).
+        supported = getattr(self.exchange, "timeframes", None)
+        if isinstance(supported, dict) and supported:
+            for name in {self.timeframe, self.monitor_timeframe}:
+                if name not in supported:
+                    raise ValueError(
+                        f"Timeframe {name!r} is not available on this exchange. "
+                        f"Choose one of: {', '.join(supported)}"
+                    )
+
         # Data storage
         self.price_data = {symbol: [] for symbol in self.symbols}
+        self.monitor_data = {}
+        # Newest signal already acted on per symbol, so a stopped-out trade
+        # does not re-enter on the same candle's signal.
+        self._last_entry_signal = {}
         self.signals = []
         # Candlestick observations are informational, not trade signals.
         self.pattern_observations = []
@@ -182,13 +210,21 @@ class ZenitramBot:
             )
         )
 
-        logger.info("Trading bot initialized successfully")
+        logger.info(
+            "Trading bot initialized: signals on %s candles, positions watched on %s candles",
+            self.timeframe, self.monitor_timeframe,
+        )
 
     def load_config(self, config_path: str) -> Dict:
         """Load configuration from file"""
         default_config = {
             "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"],
-            "timeframe": "1m",
+            "timeframe": "6h",
+            "monitor_timeframe": "1m",
+            "stop_atr_multiplier": 2.0,
+            "target_atr_multiplier": 3.0,
+            "paper_max_signal_age_seconds": 300,
+            "paper_max_entry_deviation_fraction": 0.003,
             "risk_per_trade": 0.02,  # 2% risk per trade
             "paper_trading": True,
             "paper_fee_rate": 0.001,
@@ -196,14 +232,14 @@ class ZenitramBot:
             "paper_slippage_rate": 0.0003,
             "paper_allow_shorts": True,
             "min_confidence": 0.6,
-            "min_reward_to_cost_ratio": 0,
+            "min_reward_to_cost_ratio": 2.0,
             "strategies": {
                 "ma_crossover": {"enabled": True, "ema_short": 9, "ema_long": 21},
                 "ma_crossover_long": {"enabled": True, "ema_short": 50, "ema_long": 200},
                 "rsi": {"enabled": True, "oversold": 30, "overbought": 70, "period": 14},
                 "bollinger": {"enabled": True, "period": 20, "std_dev": 2},
                 "mean_reversion": {"enabled": True, "threshold": 2.0},
-                "scalping": {"enabled": True, "min_profit": 0.5}
+                "scalping": {"enabled": False, "min_profit": 0.5}
             }
         }
 
@@ -238,11 +274,14 @@ class ZenitramBot:
             logger.error(f"Failed to initialize exchange: {e}")
             raise
 
-    async def fetch_market_data(self, symbol: str, limit: int = 100) -> Optional[pd.DataFrame]:
+    async def fetch_market_data(self, symbol: str, limit: int = 100,
+                                timeframe: Optional[str] = None) -> Optional[pd.DataFrame]:
         """Fetch recent market data for a symbol"""
         try:
             if self.exchange:
-                ohlcv = self.exchange.fetch_ohlcv(symbol, self.timeframe, limit=limit)
+                ohlcv = self.exchange.fetch_ohlcv(
+                    symbol, timeframe or self.timeframe, limit=limit
+                )
                 df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
                 df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
                 df.set_index('timestamp', inplace=True)
@@ -571,8 +610,8 @@ class ZenitramBot:
                 atr = float(atr_value)
 
         if np.isfinite(atr) and atr > 0:
-            risk_amount = atr * 2
-            reward_amount = atr * 3
+            risk_amount = atr * self.stop_atr_multiplier
+            reward_amount = atr * self.target_atr_multiplier
         else:
             # Fall back to the configured percentage risk.
             risk_amount = entry_price * self.risk_per_trade
@@ -839,6 +878,27 @@ class ZenitramBot:
             logger.error(f"Error analyzing {symbol}: {e}")
 
         return signals
+    async def refresh_monitor_data(self):
+        """Load the fine-grained candles used to watch prices and positions."""
+        if self.monitor_timeframe == self.timeframe:
+            self.monitor_data = self.price_data
+            return
+
+        monitor = {}
+        for symbol in self.symbols:
+            df = await self.fetch_market_data(
+                symbol, limit=300, timeframe=self.monitor_timeframe
+            )
+            monitor[symbol] = df if df is not None else pd.DataFrame()
+            await asyncio.sleep(0.1)
+        self.monitor_data = monitor
+
+    def _execution_feed(self):
+        """Candles used for current prices and stop/target checks."""
+        if self.monitor_timeframe == self.timeframe:
+            return self.price_data
+        return self.monitor_data
+
     async def run_analysis(self):
         """Run analysis on all symbols"""
         all_signals = []
@@ -899,7 +959,13 @@ class ZenitramBot:
             logger.error("Paper execution blocked: invalid price age limit.")
             return
 
-        for symbol, df in self.price_data.items():
+        feed = self._execution_feed()
+        # A candle's timestamp is its open time, so allow for its length.
+        max_age_seconds += max(
+            0.0, timeframe_to_timedelta(self.monitor_timeframe).total_seconds() - 60
+        )
+
+        for symbol, df in feed.items():
             if not isinstance(df, pd.DataFrame) or df.empty:
                 continue
 
@@ -937,12 +1003,12 @@ class ZenitramBot:
         # Update existing simulated positions first.
         if getattr(self, "_gap_detected", False):
             self.risk_manager.update_positions(
-                current_prices, gap=True, candles=self.price_data
+                current_prices, gap=True, candles=feed
             )
             logger.warning("Gap guard: new entries skipped this cycle")
             return
         self.risk_manager.update_positions(
-            current_prices, candles=self.price_data
+            current_prices, candles=feed
         )
 
         # Respect the risk manager's emergency and daily stop conditions.
@@ -1024,6 +1090,14 @@ class ZenitramBot:
                 )
                 continue
 
+            last_entry = self._last_entry_signal.get(signal.symbol)
+            if last_entry is not None and signal_time <= last_entry:
+                logger.debug(
+                    "Paper entry skipped for %s: this signal was already used",
+                    signal.symbol,
+                )
+                continue
+
             if signal.symbol not in current_prices:
                 logger.warning(
                     "Paper entry skipped for %s: no accepted current price",
@@ -1073,6 +1147,7 @@ class ZenitramBot:
             )
 
             if position is not None:
+                self._last_entry_signal[signal.symbol] = signal_time
                 logger.info(
                     "PAPER POSITION OPENED: %s %s at %.6f | "
                     "Size: %.8f | SL: %.6f | TP: %.6f",
@@ -1118,6 +1193,7 @@ class ZenitramBot:
                     self._gap_detected = False
                 self._last_scan_at = now
                 signals = await self.run_analysis()
+                await self.refresh_monitor_data()
                 self.signals.extend(signals)
                 self.signals = self.signals[-100:]
 

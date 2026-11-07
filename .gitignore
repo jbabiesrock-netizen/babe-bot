@@ -67,3 +67,4 @@ backups/
 
 # Archived trade history and account snapshots
 archive/
+backtest_data/
