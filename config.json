@@ -1,69 +1,47 @@
 {
-    "symbols": [
-        "BTC/USD",
-        "ETH/USD",
-        "SOL/USD",
-        "XRP/USD"
-    ],
-    "timeframe": "6h",
-    "monitor_timeframe": "1m",
-    "stop_atr_multiplier": 2.0,
-    "target_atr_multiplier": 3.0,
-    "paper_max_signal_age_seconds": 300,
-    "paper_max_entry_deviation_fraction": 0.003,
-    "risk_per_trade": 0.02,
-    "paper_trading": true,
-    "paper_fee_rate": 0.009,
-    "paper_maker_fee_rate": 0.005,
-    "paper_slippage_rate": 0.0003,
-    "paper_allow_shorts": true,
-    "min_confidence": 0.6,
-    "min_reward_to_cost_ratio": 2.0,
-    "initial_balance": 10000,
-    "max_position_size": 0.1,
-    "daily_loss_limit": 0.05,
-    "strategies": {
-        "ma_crossover": {
-            "enabled": true,
-            "ema_short": 9,
-            "ema_long": 21
-        },
-        "ma_crossover_long": {
-            "enabled": true,
-            "ema_short": 50,
-            "ema_long": 200
-        },
-        "rsi": {
-            "enabled": true,
-            "oversold": 30,
-            "overbought": 70,
-            "period": 14
-        },
-        "bollinger": {
-            "enabled": true,
-            "period": 20,
-            "std_dev": 2
-        },
-        "mean_reversion": {
-            "enabled": true,
-            "threshold": 2.0,
-            "lookback_period": 20
-        },
-        "scalping": {
-            "enabled": false,
-            "min_profit": 0.5,
-            "volume_multiplier": 2.0
-        }
-    },
-    "risk_management": {
-        "max_trades_per_hour": 10,
-        "max_open_positions": 3,
-        "emergency_stop": true,
-        "news_filter": true
-    },
-    "notifications": {
-        "email_enabled": false,
-        "telegram_enabled": false,
-        "console_enabled": true
-    }
+  "symbols": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"],
+  "exchange_id": "kraken",
+  "timeframe": "6h",
+  "monitor_timeframe": "1m",
+  "scan_interval_seconds": 60,
+  "history_candles": 400,
+  "market_mode": "spot",
+  "market_modes": {
+    "spot": {"enabled": true, "description": "Long-only spot signals; SELL means exit or avoid a long."},
+    "margin": {"enabled": false, "description": "Separate mode; enable only after separately reviewing Kraken margin rules and costs."}
+  },
+  "short_entries_enabled": false,
+  "stop_atr_multiplier": 1.5,
+  "target_atr_multiplier": 3.0,
+  "pullback_lookback": 3,
+  "pullback_tolerance_fraction": 0.005,
+  "rsi_period": 14,
+  "rsi_entry_min": 50,
+  "rsi_entry_max": 70,
+  "rsi_exit_max": 45,
+  "min_reward_to_cost_ratio": 2.0,
+  "paper_fee_rate": 0.004,
+  "paper_maker_fee_rate": 0.0025,
+  "paper_slippage_rate": 0.0005,
+  "paper_simulation": {"enabled": false, "description": "Signals are not orders. Use the backtest/paper journal separately; no exchange order API is used."},
+  "paper_trading": true,
+  "paper_allow_shorts": false,
+  "risk_per_trade": 0.02,
+  "initial_balance": 10000,
+  "max_position_size": 0.1,
+  "daily_loss_limit": 0.05,
+  "paper_max_signal_age_seconds": 300,
+  "paper_max_entry_deviation_fraction": 0.003,
+  "min_confidence": 0.6,
+  "strategies": {
+    "trend_pullback": {"enabled": true},
+    "ma_crossover": {"enabled": false, "ema_short": 9, "ema_long": 21},
+    "ma_crossover_long": {"enabled": false, "ema_short": 50, "ema_long": 200},
+    "rsi": {"enabled": false, "oversold": 30, "overbought": 70, "period": 14},
+    "bollinger": {"enabled": false, "period": 20, "std_dev": 2},
+    "mean_reversion": {"enabled": false, "threshold": 2.0, "lookback_period": 20},
+    "scalping": {"enabled": false, "min_profit": 0.5, "volume_multiplier": 2.0}
+  },
+  "risk_management": {"max_trades_per_hour": 10, "max_open_positions": 3, "emergency_stop": true, "news_filter": false},
+  "notifications": {"email_enabled": false, "telegram_enabled": true, "console_enabled": true}
 }
